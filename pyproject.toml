@@ -5,8 +5,16 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "livekit-agents[silero,speechmatics,turn-detector]~=1.2",
+    "autogen-agentchat>=0.7.5",
+    "autogen-core>=0.7.5",
+    "autogen-ext[openai]>=0.7.5",
+    "livekit-agents[deepgram,silero,speechmatics,turn-detector]~=1.2",
     "livekit-plugins-noise-cancellation~=0.2",
     "livekit-plugins-openai>=1.2.16",
     "python-dotenv>=1.2.1",
+]
+
+[dependency-groups]
+dev = [
+    "debugpy>=1.8.17",
 ]
