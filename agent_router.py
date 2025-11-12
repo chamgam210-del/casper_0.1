@@ -24,6 +24,9 @@ from team_handoff import get_background_processor, JobStatus
 from mem0 import Memory
 from autogen_ext.memory.mem0 import Mem0Memory
 
+# Memory service for background processing
+from memory_service import get_memory_service
+
 # Configure logging
 logger = logging.getLogger(__name__)
 
@@ -109,6 +112,11 @@ class AgentRouter:
         
         # Initialize background processor
         self.background_processor = get_background_processor(self)
+        
+        # Initialize and start memory service
+        self.memory_service = get_memory_service()
+        self.memory_service.start()
+        logger.info("✅ Memory service started in background thread")
         
         # User input system for background planner team
         self.user_input_queue = asyncio.Queue()
@@ -219,34 +227,45 @@ Provide a brief summary (2-3 sentences) highlighting the most important informat
         """
         Check if it's time to save conversation to memory and do so if needed.
         Saves every 15 seconds if there's new conversation content.
+        Uses memory service queue for completely non-blocking operation.
         """
-        if not self.memory or not self.conversation_buffer:
+        if not self.conversation_buffer:
             return
         
         now = datetime.now()
         time_elapsed = (now - self.last_memory_save).total_seconds()
         
         if time_elapsed >= self.memory_save_interval:
-            try:
-                # Summarize the conversation buffer
-                summary = await self._summarize_conversation(self.conversation_buffer)
-                
-                if summary:
-                    # Add summary to Mem0 memory using AutoGen's Mem0Memory
-                    await self.memory.add(
-                        MemoryContent(
-                            content=summary,
-                            mime_type="text/plain"
-                        )
-                    )
-                    logger.info(f"💾 Saved conversation summary to memory: {summary[:80]}...")
-                
-                # Clear the buffer and update timestamp
-                self.conversation_buffer.clear()
-                self.last_memory_save = now
-                
-            except Exception as e:
-                logger.error(f"❌ Error saving memory: {e}")
+            # Create a copy of the buffer to avoid race conditions
+            buffer_copy = self.conversation_buffer.copy()
+            
+            # Clear the buffer and update timestamp immediately
+            self.conversation_buffer.clear()
+            self.last_memory_save = now
+            
+            # Queue memory write (completely non-blocking, happens in background thread)
+            asyncio.create_task(self._queue_memory_write(buffer_copy))
+    
+    async def _queue_memory_write(self, messages: List[Dict[str, str]]):
+        """Queue a memory write to the background service."""
+        try:
+            # Summarize the conversation buffer
+            summary = await self._summarize_conversation(messages)
+            
+            if summary:
+                # Queue the memory write - this is instant, no blocking
+                self.memory_service.queue_memory_write(
+                    messages=summary,  # Mem0 expects string or list
+                    user_id="casper_user",
+                    metadata={
+                        "timestamp": datetime.now().isoformat(),
+                        "message_count": len(messages)
+                    }
+                )
+                logger.info(f"� Queued memory write: {summary[:80]}...")
+            
+        except Exception as e:
+            logger.error(f"❌ Error queueing memory write: {e}")
     
     def _add_to_conversation_buffer(self, role: str, content: str):
         """Add a message to the conversation buffer for later summarization."""
@@ -749,6 +768,16 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
     async def stop_background_processing(self):
         """Stop the background processing system"""
         await self.background_processor.stop()
+        
+    def cleanup(self):
+        """Cleanup resources on shutdown."""
+        logger.info("🧹 Cleaning up agent router...")
+        
+        # Stop memory service
+        if hasattr(self, 'memory_service') and self.memory_service:
+            self.memory_service.stop()
+        
+        logger.info("✅ Agent router cleanup complete")
 
     async def process_user_input(self, user_input: str) -> AsyncIterable[str]:
         """
