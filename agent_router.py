@@ -8,6 +8,8 @@
 import os
 import logging
 from typing import AsyncIterable, Dict, Any, List
+import asyncio
+from datetime import datetime
 
 # AutoGen components
 from autogen_agentchat.agents import AssistantAgent, UserProxyAgent
@@ -15,10 +17,12 @@ from autogen_agentchat.teams import Swarm
 from autogen_agentchat.conditions import TextMentionTermination
 from autogen_ext.models.openai import OpenAIChatCompletionClient
 from autogen_core import CancellationToken
+from autogen_core.memory import MemoryContent
 from team_handoff import get_background_processor, JobStatus
-import asyncio
-import asyncio
-from autogen_core import CancellationToken
+
+# Mem0 for persistent memory
+from mem0 import Memory
+from autogen_ext.memory.mem0 import Mem0Memory
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -100,6 +104,9 @@ class AgentRouter:
         self._setup_direct_answer_agent()
         self._setup_planner_team()
         
+        # Initialize Mem0 memory system
+        self._setup_memory()
+        
         # Initialize background processor
         self.background_processor = get_background_processor(self)
         
@@ -110,7 +117,183 @@ class AgentRouter:
         self._last_context = None  # Track conversation context (e.g., 'chess', 'cooking', etc.)
         self.last_planner_question = None  # Store the last planner message for UserProxyAgent
         
+        # Conversation tracking for memory summarization
+        self.conversation_buffer = []  # Buffer to collect conversation messages
+        self.last_memory_save = datetime.now()
+        self.memory_save_interval = 15.0  # Save memory every 15 seconds
+        
         logger.info(f"Agent Router initialized with router model: {self.router_model}, agent model: {self.agent_model}")
+    
+    def _setup_memory(self):
+        """Set up Mem0 memory system for persistent conversation memory."""
+        try:
+            # Local OSS configuration with ChromaDB (following working example)
+            config = {
+                "vector_store": {
+                    "provider": "chroma",
+                    "config": {
+                        "collection_name": "casper_memories",
+                        "path": "/home/chamz210/casper_0.3/casper/memory_db/chroma_db",
+                    }
+                },
+                "embedder": {
+                    "provider": "openai",
+                    "config": {
+                        "model": "text-embedding-3-small",
+                    }
+                },
+                "llm": {
+                    "provider": "openai",
+                    "config": {
+                        "model": "gpt-4o-mini",
+                    }
+                },
+                "history_db_path": "/home/chamz210/casper_0.3/casper/memory_db/mem0_history.db",
+            }
+            
+            self.memory = Mem0Memory(
+                user_id="casper_user",
+                is_cloud=False,
+                api_key=None,
+                config=config,
+            )
+            
+            # Check what memories exist on startup (async operation)
+            logger.info("✅ Mem0 memory system initialized with persistent storage")
+            logger.info(f"   ChromaDB: /home/chamz210/casper_0.3/casper/memory_db/chroma_db")
+            logger.info(f"   History DB: /home/chamz210/casper_0.3/casper/memory_db/mem0_history.db")
+        except Exception as e:
+            logger.error(f"❌ Failed to initialize Mem0 memory: {e}")
+            self.memory = None
+    
+    async def _summarize_conversation(self, messages: List[Dict[str, str]]) -> str:
+        """
+        Summarize a conversation using LLM.
+        
+        Args:
+            messages: List of conversation messages with 'role' and 'content'
+            
+        Returns:
+            A concise summary of the conversation
+        """
+        if not messages:
+            return ""
+        
+        # Format messages for summarization
+        conversation_text = "\n".join([
+            f"{msg['role']}: {msg['content']}" for msg in messages
+        ])
+        
+        summary_prompt = f"""Summarize this conversation concisely, focusing on key facts, preferences, and context that should be remembered:
+
+{conversation_text}
+
+Provide a brief summary (2-3 sentences) highlighting the most important information."""
+        
+        try:
+            # Use OpenAI API directly for summarization
+            import openai
+            import os
+            
+            client = openai.AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+            
+            response = await client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[
+                    {"role": "system", "content": "You are a helpful assistant that creates concise conversation summaries."},
+                    {"role": "user", "content": summary_prompt}
+                ],
+                max_tokens=150,
+                temperature=0.3
+            )
+            
+            summary = response.choices[0].message.content.strip()
+            logger.info(f"📝 Conversation summarized: {summary[:100]}...")
+            return summary
+        except Exception as e:
+            logger.error(f"❌ Error summarizing conversation: {e}")
+            # Fallback: just join the messages
+            return " ".join([msg['content'] for msg in messages[-3:]])  # Last 3 messages
+    
+    async def _save_memory_if_needed(self):
+        """
+        Check if it's time to save conversation to memory and do so if needed.
+        Saves every 15 seconds if there's new conversation content.
+        """
+        if not self.memory or not self.conversation_buffer:
+            return
+        
+        now = datetime.now()
+        time_elapsed = (now - self.last_memory_save).total_seconds()
+        
+        if time_elapsed >= self.memory_save_interval:
+            try:
+                # Summarize the conversation buffer
+                summary = await self._summarize_conversation(self.conversation_buffer)
+                
+                if summary:
+                    # Add summary to Mem0 memory using AutoGen's Mem0Memory
+                    await self.memory.add(
+                        MemoryContent(
+                            content=summary,
+                            mime_type="text/plain"
+                        )
+                    )
+                    logger.info(f"💾 Saved conversation summary to memory: {summary[:80]}...")
+                
+                # Clear the buffer and update timestamp
+                self.conversation_buffer.clear()
+                self.last_memory_save = now
+                
+            except Exception as e:
+                logger.error(f"❌ Error saving memory: {e}")
+    
+    def _add_to_conversation_buffer(self, role: str, content: str):
+        """Add a message to the conversation buffer for later summarization."""
+        self.conversation_buffer.append({
+            "role": role,
+            "content": content,
+            "timestamp": datetime.now().isoformat()
+        })
+    
+    async def _get_relevant_memories(self, query: str) -> str:
+        """
+        Retrieve relevant memories for a query.
+        
+        Args:
+            query: The user's query
+            
+        Returns:
+            A formatted string of relevant memories, or empty string if none
+        """
+        if not self.memory:
+            logger.warning("⚠️ Memory system not initialized, skipping memory retrieval")
+            return ""
+        
+        try:
+            logger.debug(f"🔍 Searching memories for: {query[:50]}...")
+            
+            # Use AutoGen's Mem0Memory query() method
+            results = await self.memory.query(query)
+            
+            logger.debug(f"📊 Memory search returned {len(results.results) if results and results.results else 0} results")
+            
+            if results and results.results:
+                memories = [
+                    f"- {result.content}" 
+                    for result in results.results[:3]  # Top 3 memories
+                ]
+                memory_context = "\n".join(memories)
+                logger.info(f"🧠 Retrieved {len(memories)} relevant memories")
+                logger.debug(f"Memory context: {memory_context}")
+                return f"\n\n**Relevant context from previous conversations:**\n{memory_context}\n"
+            else:
+                logger.debug("No relevant memories found for query")
+            
+        except Exception as e:
+            logger.error(f"❌ Error retrieving memories: {e}", exc_info=True)
+        
+        return ""
     
     def _setup_router_agent(self):
         """Set up the fast LLM classifier for routing decisions."""
@@ -136,9 +319,13 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
     
     def _setup_direct_answer_agent(self):
         """Set up the direct answer agent for simple queries."""
+        # Prepare memory list - only add if memory was initialized successfully
+        memory_list = [self.memory] if hasattr(self, 'memory') and self.memory else []
+        
         self.direct_answer = AssistantAgent(
             "direct_answer",
             model_client=self._agent_client,
+            memory=memory_list,
             system_message="""You are Casper, a concise, natural, helpful voice assistant.
             You handle direct questions and casual conversation.
             
@@ -148,6 +335,7 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             - For speaker diarization: transcripts may include [Speaker S1]/[Speaker S2]
             - Address speakers clearly when multiple people are present
             - No complex analysis or multi-step planning - keep it simple and direct
+            - Use context from previous conversations when relevant
             
             You are great at: greetings, simple questions, casual chat, basic information."""
         )
@@ -155,16 +343,20 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
     def _setup_planner_team(self):
         """Set up the specialized planner team with new expert agents."""
         
+        # Prepare memory list - only add if memory was initialized successfully
+        memory_list = [self.memory] if hasattr(self, 'memory') and self.memory else []
+        
         # Planner - Decomposes tasks into sub-tasks
         self.planner = AssistantAgent(
             "planner",
             model_client=self._agent_client,
+            memory=memory_list,
             handoffs=["doer_executor", "synthesizer", "critic_verifier", "user_proxy"],
             system_message="""You are a strategic task planner and decomposer.
             Your role: Break down complex requests into clear, actionable sub-tasks.
             
             Process:
-            1. Analyze the user's request thoroughly
+            1. Analyze the user's request thoroughly (check memory for context from previous conversations)
             2. If you need CRITICAL clarification, YOU MUST:
                a) First, write your question in your message (the actual question text)
                b) Then, in the SAME message, handoff to user_proxy
@@ -386,8 +578,19 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
         logger.info(f"Processing direct query: '{user_input}'")
         
         try:
+            # Add user input to conversation buffer
+            self._add_to_conversation_buffer("user", user_input)
+            
+            # Get relevant memories for context
+            memory_context = await self._get_relevant_memories(user_input)
+            
+            # Augment the user input with memory context if available
+            enhanced_input = user_input
+            if memory_context:
+                enhanced_input = f"{user_input}{memory_context}"
+            
             # Stream response from direct answer agent
-            stream = self.direct_answer.run_stream(task=user_input)
+            stream = self.direct_answer.run_stream(task=enhanced_input)
             final_response = ""
             
             async for event in stream:
@@ -401,6 +604,13 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
                             # Log agent message
                             logger.info(f"🤖 AGENT [DIRECT_ANSWER]: {clean_content.strip()}")
                             final_response = clean_content.strip()
+            
+            # Add assistant response to conversation buffer
+            if final_response:
+                self._add_to_conversation_buffer("assistant", final_response)
+            
+            # Check if it's time to save memory
+            await self._save_memory_if_needed()
             
             # Yield the final response for TTS
             if final_response:
@@ -427,8 +637,19 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
         logger.info(f"Processing complex query with planner team: '{user_input}'")
         
         try:
+            # Add user input to conversation buffer
+            self._add_to_conversation_buffer("user", user_input)
+            
+            # Get relevant memories for context
+            memory_context = await self._get_relevant_memories(user_input)
+            
+            # Augment the user input with memory context if available
+            enhanced_input = user_input
+            if memory_context:
+                enhanced_input = f"{user_input}{memory_context}"
+            
             # Stream response from planner team
-            stream = self.planner_team.run_stream(task=user_input)
+            stream = self.planner_team.run_stream(task=enhanced_input)
             all_responses = []
             last_substantial_response = ""
             
@@ -472,6 +693,13 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
                     else:
                         # Fallback to last substantial response
                         final_response = last_substantial_response
+            
+            # Add assistant response to conversation buffer
+            if final_response:
+                self._add_to_conversation_buffer("assistant", final_response)
+            
+            # Check if it's time to save memory
+            await self._save_memory_if_needed()
             
             if final_response:
                 for char in final_response:
