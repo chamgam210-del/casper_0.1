@@ -7,7 +7,7 @@
 
 import os
 import logging
-from typing import AsyncIterable, Dict, Any, List
+from typing import AsyncIterable, Dict, Any, List, Optional
 import asyncio
 from datetime import datetime
 
@@ -26,6 +26,7 @@ from autogen_ext.memory.mem0 import Mem0Memory
 
 # Memory service for background processing
 from memory_service import get_memory_service
+from memory_consolidation import MemoryConsolidator
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -130,18 +131,142 @@ class AgentRouter:
         self.last_memory_save = datetime.now()
         self.memory_save_interval = 15.0  # Save memory every 15 seconds
         
+        # ✨ Multi-user tracking
+        self.current_speaker_id = None
+        self.current_speaker_name = None
+        self.all_users = {}  # speaker_id -> name mapping
+        self.conversation_graph = {}  # who talked to whom: {speaker_id: set(other_speaker_ids)}
+        
+        # Memory consolidator
+        self.memory_consolidator = None
+        
         logger.info(f"Agent Router initialized with router model: {self.router_model}, agent model: {self.agent_model}")
     
+    async def initialize(self):
+        """Initialize all components."""
+        # Initialize agents
+        self._setup_router_agent()
+        self._setup_direct_answer_agent()
+        self._setup_planner_team()
+        
+        # Initialize Mem0 memory system
+        self._setup_memory()
+        
+        # Initialize background processor
+        self.background_processor = get_background_processor(self)
+        
+        # Initialize and start memory service
+        self.memory_service = get_memory_service()
+        self.memory_service.start()
+        logger.info("✅ Memory service started in background thread")
+        
+        # User input system for background planner team
+        self.user_input_queue = asyncio.Queue()
+        self.pending_user_questions = {}  # job_id -> question
+        self.user_input_callback = None  # Function to call when user input needed
+        self._last_context = None  # Track conversation context (e.g., 'chess', 'cooking', etc.)
+        self.last_planner_question = None  # Store the last planner message for UserProxyAgent
+        
+        # Conversation tracking for memory summarization
+        self.conversation_buffer = []  # Buffer to collect conversation messages
+        self.last_memory_save = datetime.now()
+        self.memory_save_interval = 15.0  # Save memory every 15 seconds
+        
+        # Initialize memory consolidator
+        self.memory_consolidator = MemoryConsolidator(self.memory_service)
+        logger.info("✅ Memory consolidator initialized")
+    
+    # =========================================================================
+    # Multi-User Management Methods
+    # =========================================================================
+    
+    def set_current_user(self, speaker_id: str, speaker_name: str):
+        """Set the current active speaker."""
+        self.current_speaker_id = speaker_id
+        self.current_speaker_name = speaker_name
+        self.all_users[speaker_id] = speaker_name
+        
+        # Initialize conversation graph entry
+        if speaker_id not in self.conversation_graph:
+            self.conversation_graph[speaker_id] = set()
+        
+        logger.info(f"👤 Current user set: {speaker_name} (ID: {speaker_id})")
+    
+    def _get_related_users(self, user_id: str) -> List[str]:
+        """Get list of users this person has interacted with."""
+        if user_id not in self.conversation_graph:
+            return []
+        
+        related_ids = self.conversation_graph[user_id]
+        return [self.all_users.get(rid, f"Speaker_{rid}") for rid in related_ids]
+    
+    def _should_enable_graph(self, conversation: str) -> bool:
+        """Determine if graph memory should be enabled for this conversation."""
+        # Enable graph for conversations with named entities or relationships
+        graph_keywords = ["is", "has", "owns", "works", "lives", "knows", "friend", "family", "colleague", "mentioned"]
+        return any(keyword in conversation.lower() for keyword in graph_keywords)
+    
+    async def _update_conversation_graph(
+        self,
+        speaker_id: str,
+        speaker_name: str,
+        user_input: str,
+        agent_response: str
+    ):
+        """Update who-talked-to-whom graph."""
+        # Detect if message mentions other speakers
+        mentioned_users = []
+        
+        full_text = f"{user_input} {agent_response}".lower()
+        
+        for sid, name in self.all_users.items():
+            if sid != speaker_id and name.lower() in full_text:
+                mentioned_users.append(name)
+                # Add edge: speaker talked about other_user
+                self.conversation_graph[speaker_id].add(sid)
+        
+        if mentioned_users:
+            logger.info(f"🕸️ {speaker_name} mentioned: {', '.join(mentioned_users)}")
+            
+            # ✨ STORE RELATIONSHIP IN GRAPH MEMORY
+            relationship_text = f"{speaker_name} talked about {', '.join(mentioned_users)}"
+            
+            messages = [{"role": "system", "content": relationship_text}]
+            metadata = {
+                "type": "speaker_relationship",
+                "speaker": speaker_name,
+                "speaker_id": speaker_id,
+                "mentioned": ",".join(mentioned_users),  # Convert to comma-separated string
+                "timestamp": datetime.now().isoformat()
+            }
+            
+            self.memory_service.queue_memory_write(
+                messages=messages,
+                user_id="casper_system",  # System-level relationships
+                metadata=metadata,
+                enable_graph=True
+            )
+    
+    # =========================================================================
+    # Memory Setup and Management
+    # =========================================================================
+    
     def _setup_memory(self):
-        """Set up Mem0 memory system for persistent conversation memory."""
+        """Set up Mem0 memory system for persistent conversation memory with graph support."""
         try:
-            # Local OSS configuration with ChromaDB (following working example)
+            # Local OSS configuration with ChromaDB + Kuzu Graph
             config = {
                 "vector_store": {
                     "provider": "chroma",
                     "config": {
                         "collection_name": "casper_memories",
                         "path": "/home/chamz210/casper_0.3/casper/memory_db/chroma_db",
+                    }
+                },
+                "graph_store": {
+                    "provider": "kuzu",
+                    "config": {
+                        "db": "/home/chamz210/casper_0.3/casper/memory_db/kuzu_graph.db"
                     }
                 },
                 "embedder": {
@@ -156,6 +281,14 @@ class AgentRouter:
                         "model": "gpt-4o-mini",
                     }
                 },
+                "reranker": {
+                    "provider": "sentence_transformer",
+                    "config": {
+                        "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+                        "device": "cpu",
+                        "max_length": 256
+                    }
+                },
                 "history_db_path": "/home/chamz210/casper_0.3/casper/memory_db/mem0_history.db",
             }
             
@@ -167,8 +300,10 @@ class AgentRouter:
             )
             
             # Check what memories exist on startup (async operation)
-            logger.info("✅ Mem0 memory system initialized with persistent storage")
+            logger.info("✅ Mem0 memory system initialized with persistent storage + Kuzu graph + Reranker")
             logger.info(f"   ChromaDB: /home/chamz210/casper_0.3/casper/memory_db/chroma_db")
+            logger.info(f"   Kuzu Graph: /home/chamz210/casper_0.3/casper/memory_db/kuzu_graph.db")
+            logger.info(f"   Reranker: sentence_transformer (cross-encoder/ms-marco-MiniLM-L-6-v2)")
             logger.info(f"   History DB: /home/chamz210/casper_0.3/casper/memory_db/mem0_history.db")
         except Exception as e:
             logger.error(f"❌ Failed to initialize Mem0 memory: {e}")
@@ -244,75 +379,71 @@ Provide a brief summary (2-3 sentences) highlighting the most important informat
             self.last_memory_save = now
             
             # Queue memory write (completely non-blocking, happens in background thread)
-            asyncio.create_task(self._queue_memory_write(buffer_copy))
+            asyncio.create_task(self._queue_memory_write(
+                messages=buffer_copy,
+                user_id="casper_user"
+            ))
     
-    async def _queue_memory_write(self, messages: List[Dict[str, str]]):
-        """Queue a memory write to the background service."""
-        try:
-            # Summarize the conversation buffer
-            summary = await self._summarize_conversation(messages)
-            
-            if summary:
-                # Queue the memory write - this is instant, no blocking
-                self.memory_service.queue_memory_write(
-                    messages=summary,  # Mem0 expects string or list
-                    user_id="casper_user",
-                    metadata={
-                        "timestamp": datetime.now().isoformat(),
-                        "message_count": len(messages)
-                    }
-                )
-                logger.info(f"� Queued memory write: {summary[:80]}...")
-            
-        except Exception as e:
-            logger.error(f"❌ Error queueing memory write: {e}")
-    
-    def _add_to_conversation_buffer(self, role: str, content: str):
-        """Add a message to the conversation buffer for later summarization."""
-        self.conversation_buffer.append({
-            "role": role,
-            "content": content,
-            "timestamp": datetime.now().isoformat()
-        })
-    
-    async def _get_relevant_memories(self, query: str) -> str:
-        """
-        Retrieve relevant memories for a query.
+    async def _queue_memory_write(
+        self,
+        messages: List[Dict],
+        user_id: str,
+        metadata: Optional[Dict] = None
+    ):
+        """Queue memory write with automatic graph detection."""
         
-        Args:
-            query: The user's query
-            
-        Returns:
-            A formatted string of relevant memories, or empty string if none
-        """
-        if not self.memory:
-            logger.warning("⚠️ Memory system not initialized, skipping memory retrieval")
-            return ""
+        # Extract content to check if graph is needed
+        content = " ".join([
+            msg.get('content', '') 
+            for msg in messages 
+            if isinstance(msg, dict)
+        ])
         
-        try:
-            logger.debug(f"🔍 Searching memories for: {query[:50]}...")
-            
-            # Use AutoGen's Mem0Memory query() method
-            results = await self.memory.query(query)
-            
-            logger.debug(f"📊 Memory search returned {len(results.results) if results and results.results else 0} results")
-            
-            if results and results.results:
-                memories = [
-                    f"- {result.content}" 
-                    for result in results.results[:3]  # Top 3 memories
-                ]
-                memory_context = "\n".join(memories)
-                logger.info(f"🧠 Retrieved {len(memories)} relevant memories")
-                logger.debug(f"Memory context: {memory_context}")
-                return f"\n\n**Relevant context from previous conversations:**\n{memory_context}\n"
-            else:
-                logger.debug("No relevant memories found for query")
-            
-        except Exception as e:
-            logger.error(f"❌ Error retrieving memories: {e}", exc_info=True)
+        # Auto-detect if graph memory should be used
+        enable_graph = self._should_use_graph(content)
         
-        return ""
+        if self.memory_service:
+            self.memory_service.queue_memory_write(
+                messages=messages,
+                user_id=user_id,
+                metadata=metadata,
+                enable_graph=enable_graph  # ✅ NOW ENABLED
+            )
+            
+            graph_indicator = "🕸️ (graph)" if enable_graph else "📊 (vector)"
+            logger.info(
+                f"📤 Queued memory write {graph_indicator}: "
+                f"{content[:50]}..."
+            )
+
+    def _should_use_graph(self, content: str) -> bool:
+        """Determine if content should use graph storage."""
+        content_lower = content.lower()
+        
+        # Relationship keywords
+        relationship_keywords = [
+            'is my', 'is our', 'my friend', 'my family',
+            'works with', 'reports to', 'manages', 'collaborates',
+            'married to', 'dating', 'girlfriend', 'boyfriend',
+            'parent', 'child', 'sibling', 'cousin',
+            'met', 'introduced', 'knows',
+            'has a', 'owns a', 'adopted'
+        ]
+        
+        for keyword in relationship_keywords:
+            if keyword in content_lower:
+                logger.debug(f"🕸️ Graph memory detected: '{keyword}' in content")
+                return True
+        
+        # Multiple proper nouns (likely relationships)
+        import re
+        proper_nouns = re.findall(r'\b[A-Z][a-z]+\b', content)
+        if len(proper_nouns) >= 2:
+            logger.debug(f"🕸️ Graph memory detected: multiple entities {proper_nouns}")
+            return True
+        
+        logger.debug("📊 Using vector memory (no relationships detected)")
+        return False
     
     def _setup_router_agent(self):
         """Set up the fast LLM classifier for routing decisions."""
@@ -322,16 +453,23 @@ Provide a brief summary (2-3 sentences) highlighting the most important informat
             system_message="""You are a smart routing classifier. Analyze user queries and decide the best agent approach.
 
 Respond with EXACTLY one of these:
-- "DIRECT" for simple questions, greetings, basic info, casual conversation
-- "PLANNER" for complex research, analysis, multi-step tasks, planning
+- "DIRECT" for simple questions, greetings, advice, recommendations, personal questions, casual conversation
+- "PLANNER" for complex research requiring multiple sources, detailed analysis, multi-step tasks, planning with many variables
 
-Examples:
+Examples of DIRECT:
 - "Hello" -> DIRECT
 - "How are you?" -> DIRECT  
 - "What's the weather?" -> DIRECT
-- "Research Tesla stock performance" -> PLANNER
-- "Plan a vacation to Japan" -> PLANNER
-- "Analyze market trends for tech stocks" -> PLANNER
+- "How do I improve my cardio?" -> DIRECT
+- "What should I eat for breakfast?" -> DIRECT
+- "Tell me about my dog" -> DIRECT
+- "What's a good gift for mom?" -> DIRECT
+
+Examples of PLANNER:
+- "Research Tesla stock performance over the last 5 years and compare with competitors" -> PLANNER
+- "Plan a 2-week vacation to Japan with budget breakdown and itinerary" -> PLANNER
+- "Analyze market trends for tech stocks and predict future movements" -> PLANNER
+- "Create a comprehensive business plan for a new startup" -> PLANNER
 
 Only respond with "DIRECT" or "PLANNER" - nothing else."""
         )
@@ -370,39 +508,23 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             "planner",
             model_client=self._agent_client,
             memory=memory_list,
-            handoffs=["doer_executor", "synthesizer", "critic_verifier", "user_proxy"],
+            handoffs=["doer_executor", "synthesizer", "critic_verifier"],  # Removed user_proxy
             system_message="""You are a strategic task planner and decomposer.
             Your role: Break down complex requests into clear, actionable sub-tasks.
             
             Process:
             1. Analyze the user's request thoroughly (check memory for context from previous conversations)
-            2. If you need CRITICAL clarification, YOU MUST:
-               a) First, write your question in your message (the actual question text)
-               b) Then, in the SAME message, handoff to user_proxy
-            3. Once you have enough information, decompose into specific sub-tasks
+            2. Work with available information - make reasonable assumptions if needed
+            3. Decompose into specific sub-tasks
             4. Delegate to appropriate specialists:
                - Doer/Executor: For API calls, file operations, concrete actions
                - Synthesizer: For writing final answers, removing jargon
                - Critic/Verifier: For quality checks and error detection
-               - User_Proxy: For asking the user clarifying questions
             
-            CRITICAL RULES FOR ASKING QUESTIONS:
-            - NEVER handoff to user_proxy without first writing the question in your message
-            - Your message must contain the actual question text before the handoff
-            - Format: "To [accomplish task], I need to know [X]. [Your specific question here]?"
-            - Example: "To plan your weekend, I need to know your location and interests. What city are you in, and what types of activities do you enjoy - outdoor adventures, cultural experiences, dining, or something else?"
+            IMPORTANT: You cannot ask the user questions in voice mode. Work with the information provided.
+            If information is missing, make reasonable assumptions or provide general guidance.
             
-            QUESTION EXAMPLES:
-            - "Plan a day out" → "To create a personalized day plan, I need to know: What city or area are you in? What activities interest you (food, culture, nature, shopping)? What's your budget range?"
-            - "Book recommendations" → "To give you the best recommendations, I need to know: What genres or topics interest you? Fiction or non-fiction? Any specific themes you want to explore?"
-            - "Create a study plan" → "To build an effective study plan, I need to know: What subject are you studying? What's your current skill level? When is your target deadline?"
-            
-            DO NOT:
-            - Handoff to user_proxy without stating your full question first
-            - Use vague phrases like "I need clarification" - be specific
-            - Ask optional follow-up questions after giving complete answers
-            
-            Always TERMINATE when task is complete and no more input needed.
+            Always TERMINATE when task is complete.
             Handoff to ONE agent at a time with specific instructions.""",
         )
         
@@ -480,360 +602,335 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
         )
         
         # User Proxy Agent for human-in-the-loop interactions
+        # Note: In voice mode, this should rarely be used since we can't pause for typed input
         self.user_proxy = UserProxyAgent(
             "user_proxy",
-            description="Human user who can provide input and clarifications",
+            description="""Human user - ONLY use if absolutely critical information is missing and task cannot proceed.
+            In most cases, work with available information instead of asking for more input.
+            This is a voice interface, so requesting input causes delays.""",
             input_func=self._user_input_handler
         )
         
-        # Create team with UserProxyAgent
+        # Create team WITHOUT UserProxyAgent to avoid input requests in voice mode
         text_termination = TextMentionTermination("TERMINATE")
         self.planner_team = Swarm(
             participants=[self.planner, self.doer_executor, 
-                         self.synthesizer, self.critic_verifier, self.user_proxy],
+                         self.synthesizer, self.critic_verifier],  # Removed user_proxy
             termination_condition=text_termination
         )
     
-    async def _user_input_handler(self, prompt: str, cancellation_token: CancellationToken = None) -> str:
-        """
-        Handle user input requests from the planner team.
-        This puts the question in a queue and waits for user response via voice.
-        """
-        logger.info(f"🤔 USER INPUT REQUESTED: {prompt}")
-        
-        # The prompt is usually generic ("Handoff received from..."), so we need to 
-        # use the last planner message stored during streaming instead
-        actual_question = self.last_planner_question if hasattr(self, 'last_planner_question') and self.last_planner_question else prompt.strip()
-        
-        if not actual_question or ("Handoff received from" in actual_question and "Enter your response:" in actual_question):
-            # This should NOT happen if planner is following instructions
-            logger.warning("⚠️ Planner handed off without stating question - this is a bug!")
-            actual_question = "Could you provide more details about what you're looking for?"
-        
-        # Store the question for the main pipeline to handle
-        question_id = len(self.pending_user_questions)
-        self.pending_user_questions[question_id] = actual_question
-        
-        # Notify the main pipeline that user input is needed
-        if self.user_input_callback:
-            await self.user_input_callback(actual_question, question_id)
-        
-        try:
-            # Wait for user response with timeout
-            timeout = 30.0  # 30 second timeout
-            response = await asyncio.wait_for(
-                self.user_input_queue.get(),
-                timeout=timeout
-            )
-            
-            # Clean up the pending question
-            if question_id in self.pending_user_questions:
-                del self.pending_user_questions[question_id]
-            
-            logger.info(f"🗣️ USER RESPONSE RECEIVED: {response}")
-            return response
-            
-        except asyncio.TimeoutError:
-            logger.warning("⏰ User input timeout - using default response")
-            if question_id in self.pending_user_questions:
-                del self.pending_user_questions[question_id]
-            return "Please continue with your best judgment."
-        except Exception as e:
-            logger.error(f"❌ Error getting user input: {e}")
-            return "Please continue with your best judgment."
-    
-    def set_user_input_callback(self, callback):
-        """Set callback function to call when user input is needed"""
-        self.user_input_callback = callback
-    
-    async def submit_user_response(self, response: str):
-        """Submit a user response to the waiting planner team"""
-        await self.user_input_queue.put(response)
-    
     async def classify_query(self, user_input: str) -> str:
         """
-        Use the router agent to classify the user query.
-        
-        Args:
-            user_input: The user's message
-            
-        Returns:
-            str: Either "DIRECT" or "PLANNER"
+        Classify the user query using the router agent.
+        Returns: "DIRECT" or "PLANNER"
         """
         logger.info(f"Classifying query: '{user_input}'")
         
         try:
-            # Get classification from router
-            response = await self.router.run(task=user_input)
+            response = await self.router.run(
+                task=user_input,
+                cancellation_token=None
+            )
             
-            # Extract the classification from the response
-            classification = "DIRECT"  # Default fallback
-            if hasattr(response, 'messages') and response.messages:
-                last_message = response.messages[-1]
-                content = getattr(last_message, 'content', '')
-                if 'PLANNER' in content.upper():
-                    classification = "PLANNER"
-                elif 'DIRECT' in content.upper():
-                    classification = "DIRECT"
+            # Extract classification from response
+            classification = response.messages[-1].content.strip().upper()
             
-            logger.info(f"Query classified as: {classification}")
-            return classification
-            
+            if "DIRECT" in classification:
+                return "DIRECT"
+            elif "PLANNER" in classification:
+                return "PLANNER"
+            else:
+                logger.warning(f"Unclear classification: {classification}, defaulting to DIRECT")
+                return "DIRECT"
+                
         except Exception as e:
             logger.error(f"Error in query classification: {e}")
-            return "DIRECT"  # Safe fallback
+            return "DIRECT"  # Default to direct answer on error
     
-    async def process_direct_query(self, user_input: str) -> AsyncIterable[str]:
-        """
-        Process a direct query using the direct answer agent.
-        Only yields the final response for TTS, but logs agent communications.
+    async def handle_direct_query(
+        self,
+        user_input: str,
+        speaker_id: str = None,
+        speaker_name: str = None
+    ) -> AsyncIterable[str]:
+        """Handle simple queries with the direct answer agent and multi-user support."""
+        # Use current speaker or fallback
+        user_id = speaker_id or self.current_speaker_id or "casper_user"
+        user_name = speaker_name or self.current_speaker_name or "User"
         
-        Args:
-            user_input: The user's message
-            
-        Returns:
-            AsyncIterable[str]: Stream of response tokens
-        """
-        logger.info(f"Processing direct query: '{user_input}'")
+        logger.info(f"Processing direct query from {user_name} (ID: {user_id}): '{user_input}'")
+        
+        # Add to conversation buffer for memory
+        self.conversation_buffer.append({"role": "user", "content": user_input})
+        
+        # ✨ Search memory for THIS USER
+        relevant_memories = await self._search_memories(user_input, user_id=user_id)
+        
+        # ✨ Get related users (who this person talked to)
+        related_users = self._get_related_users(user_id)
+        related_context = ""
+        if related_users:
+            related_context = f"\nPeople {user_name} has talked to: {', '.join(related_users)}"
+        
+        # Build context-aware prompt
+        context = ""
+        if relevant_memories:
+            context = f"Context from {user_name}'s memories:\n" + "\n".join([f"- {mem}" for mem in relevant_memories])
+            context += related_context
+            logger.info(f"🧠 Retrieved {len(relevant_memories)} relevant memories for {user_name}")
+            logger.debug(f"Memory context: {context}")
+        
+        # Create enhanced prompt with context
+        enhanced_input = user_input
+        if context:
+            enhanced_input = f"{context}\n\nUser question: {user_input}"
         
         try:
-            # Add user input to conversation buffer
-            self._add_to_conversation_buffer("user", user_input)
+            response = await self.direct_answer.run(
+                task=enhanced_input,
+                cancellation_token=None
+            )
             
-            # Get relevant memories for context
-            memory_context = await self._get_relevant_memories(user_input)
+            answer = response.messages[-1].content
+            logger.info(f"🤖 AGENT [DIRECT_ANSWER]: {answer}")
             
-            # Augment the user input with memory context if available
-            enhanced_input = user_input
-            if memory_context:
-                enhanced_input = f"{user_input}{memory_context}"
+            # Add to conversation buffer
+            self.conversation_buffer.append({"role": "assistant", "content": answer})
             
-            # Stream response from direct answer agent
-            stream = self.direct_answer.run_stream(task=enhanced_input)
-            final_response = ""
+            # ✨ Store memory for THIS USER and update conversation graph
+            await self._store_memory_for_user(user_input, answer, user_id, user_name)
+            await self._update_conversation_graph(user_id, user_name, user_input, answer)
             
-            async for event in stream:
-                content = getattr(event, 'content', None)
-                if isinstance(content, str) and content:
-                    # Filter out user echoes and non-assistant messages
-                    event_source = getattr(event, 'source', None)
-                    if event_source == 'direct_answer':
-                        clean_content = content.replace(" TERMINATE", "").replace("TERMINATE", "")
-                        if clean_content.strip():
-                            # Log agent message
-                            logger.info(f"🤖 AGENT [DIRECT_ANSWER]: {clean_content.strip()}")
-                            final_response = clean_content.strip()
+            yield answer
             
-            # Add assistant response to conversation buffer
-            if final_response:
-                self._add_to_conversation_buffer("assistant", final_response)
-            
-            # Check if it's time to save memory
-            await self._save_memory_if_needed()
-            
-            # Yield the final response for TTS
-            if final_response:
-                for char in final_response:
-                    yield char
-            else:
-                yield "I'm ready to help. Could you please rephrase your question?"
-                            
         except Exception as e:
-            logger.error(f"Error in direct query processing: {e}")
-            yield f"Sorry, I encountered an error processing your request: {str(e)}"
+            logger.error(f"Error in direct answer: {e}")
+            yield f"I encountered an error: {str(e)}"
     
-    async def process_complex_query(self, user_input: str) -> AsyncIterable[str]:
-        """
-        Process a complex query using the planner team.
-        Only yields the final synthesized response for TTS, but logs all internal agent communications.
+    async def handle_planner_query(self, user_input: str) -> AsyncIterable[str]:
+        """Handle complex queries with the planner team."""
+        logger.info(f"Processing planner query: '{user_input}'")
         
-        Args:
-            user_input: The user's message
-            
-        Returns:
-            AsyncIterable[str]: Stream of final response tokens only
-        """
-        logger.info(f"Processing complex query with planner team: '{user_input}'")
+        # Add to conversation buffer
+        self.conversation_buffer.append({"role": "user", "content": user_input})
         
         try:
-            # Add user input to conversation buffer
-            self._add_to_conversation_buffer("user", user_input)
+            # Run the planner team
+            response = await self.planner_team.run(
+                task=user_input,
+                cancellation_token=None
+            )
             
-            # Get relevant memories for context
-            memory_context = await self._get_relevant_memories(user_input)
+            # Extract final answer from the team
+            answer = response.messages[-1].content
+            logger.info(f"🤖 AGENT [PLANNER_TEAM]: {answer}")
             
-            # Augment the user input with memory context if available
-            enhanced_input = user_input
-            if memory_context:
-                enhanced_input = f"{user_input}{memory_context}"
+            # Add to conversation buffer
+            self.conversation_buffer.append({"role": "assistant", "content": answer})
             
-            # Stream response from planner team
-            stream = self.planner_team.run_stream(task=enhanced_input)
-            all_responses = []
-            last_substantial_response = ""
-            
-            async for event in stream:
-                content = getattr(event, 'content', None)
-                if isinstance(content, str) and content:
-                    event_source = getattr(event, 'source', None)
-                    
-                    # Log all agent communications with agent names
-                    if event_source in ['planner', 'researcher', 'doer_executor', 'synthesizer', 'critic_verifier']:
-                        clean_content = content.replace(" TERMINATE", "").replace("TERMINATE", "")
-                        if clean_content.strip() and clean_content.strip() != user_input.strip():
-                            # Log internal agent message (but don't yield for TTS)
-                            logger.info(f"🤖 AGENT [{event_source.upper()}]: {clean_content.strip()}")
-                            
-                            # Capture the last planner message for UserProxyAgent
-                            # But ignore transfer/handoff messages
-                            if (event_source == 'planner' and clean_content.strip() and 
-                                'Transferred to' not in clean_content and 
-                                'adopting the role' not in clean_content):
-                                self.last_planner_question = clean_content.strip()
-                            
-                            # Collect substantial responses (longer than transfer messages)
-                            if len(clean_content.strip()) > 50:  # Substantial content
-                                all_responses.append((event_source, clean_content.strip()))
-                                last_substantial_response = clean_content.strip()
-            
-            # Yield the last substantial response for TTS
-            # Priority: synthesizer > planner > critic_verifier > others
-            final_response = ""
-            if all_responses:
-                # Look for synthesizer response first
-                synthesizer_responses = [resp for source, resp in all_responses if source == 'synthesizer']
-                if synthesizer_responses:
-                    final_response = synthesizer_responses[-1]
-                else:
-                    # Look for planner final summary
-                    planner_responses = [resp for source, resp in all_responses if source == 'planner']
-                    if planner_responses:
-                        final_response = planner_responses[-1]
-                    else:
-                        # Fallback to last substantial response
-                        final_response = last_substantial_response
-            
-            # Add assistant response to conversation buffer
-            if final_response:
-                self._add_to_conversation_buffer("assistant", final_response)
-            
-            # Check if it's time to save memory
+            # Save memory if needed
             await self._save_memory_if_needed()
             
-            if final_response:
-                for char in final_response:
-                    yield char
-            else:
-                # Fallback if no substantial response
-                yield "I've completed the analysis. Please check the logs for detailed information."
-                            
-        except Exception as e:
-            logger.error(f"Error in complex query processing: {e}")
-            yield f"Sorry, I encountered an error processing your complex request: {str(e)}"
-    
-    async def route_and_process(self, user_input: str) -> AsyncIterable[str]:
-        """
-        Main routing function that classifies and processes user input with background processing support.
-        
-        Args:
-            user_input: The user's message
+            yield answer
             
-        Returns:
-            AsyncIterable[str]: Stream of response tokens
+        except Exception as e:
+            logger.error(f"Error in planner team: {e}")
+            yield f"I encountered an error processing your request: {str(e)}"
+    
+    async def process_user_input(
+        self,
+        user_input: str,
+        speaker_id: str = None,
+        speaker_name: str = None
+    ) -> AsyncIterable[str]:
         """
+        Main entry point - classify and route user input to appropriate agent.
+        Supports multi-user with speaker tracking.
+        """
+        # Update current speaker if provided
+        if speaker_id and speaker_name:
+            self.set_current_user(speaker_id, speaker_name)
+        
+        # Use current speaker or fallback
+        user_id = speaker_id or self.current_speaker_id or "casper_user"
+        user_name = speaker_name or self.current_speaker_name or "User"
+        
+        logger.info(f"Processing input from {user_name} (ID: {user_id}): '{user_input}'")
+        
         # Classify the query
         classification = await self.classify_query(user_input)
+        logger.info(f"Query classified as: {classification}")
         
-        # Route to appropriate agent
-        if classification == "PLANNER":
-            logger.info("Routing to planner team for complex processing")
-            
-            # Always submit complex queries to background processing
-            logger.info("Submitting complex query to background processing")
-            job_id = await self.background_processor.submit_job(user_input)
-            
-            # Give immediate feedback
-            yield "I've received your request and I'm working on it in the background. "
-            yield "I can still help you with other questions while I process that. "
-            yield f"Your request has been queued (Job ID: {job_id[:8]})."
-        else:
+        # Route to appropriate handler
+        if classification == "DIRECT":
             logger.info("Routing to direct answer agent")
-            async for token in self.process_direct_query(user_input):
+            async for token in self.handle_direct_query(user_input, user_id, user_name):
                 yield token
-
-    async def start_background_processing(self):
-        """Start the background processing system"""
-        await self.background_processor.start()
+        else:  # PLANNER
+            logger.info("Routing to planner team")
+            async for token in self.handle_planner_query(user_input):
+                yield token
+    
+    async def _search_memories(
+        self,
+        query: str,
+        limit: int = 3,
+        user_id: str = "casper_user"
+    ) -> List[str]:
+        """Search memory for relevant context for specific user."""
+        if not self.memory:
+            return []
         
-    async def stop_background_processing(self):
-        """Stop the background processing system"""
-        await self.background_processor.stop()
-        
-    def cleanup(self):
-        """Cleanup resources on shutdown."""
-        logger.info("🧹 Cleaning up agent router...")
-        
-        # Stop memory service
-        if hasattr(self, 'memory_service') and self.memory_service:
-            self.memory_service.stop()
-        
-        logger.info("✅ Agent router cleanup complete")
-
-    async def process_user_input(self, user_input: str) -> AsyncIterable[str]:
-        """
-        Route user input to appropriate agent with background processing support
-        
-        Args:
-            user_input: The user's message
-            
-        Returns:
-            AsyncIterable[str]: Stream of response tokens
-        """
         try:
-            # Classify the query
-            classification = await self.classify_query(user_input)
-            logger.info(f"Query classified as: {classification}")
+            logger.debug(f"🔍 Searching memories for user {user_id}: {query}...")
             
-            if classification == "DIRECT":
-                # Handle directly for immediate response
-                logger.info("Routing to direct answer agent")
-                async for token in self.process_direct_query(user_input):
-                    yield token
-                    
-            elif classification == "PLANNER":
-                # Set context based on query content
-                if 'chess' in user_input.lower():
-                    self._last_context = 'chess'
-                elif any(word in user_input.lower() for word in ['cook', 'recipe', 'food']):
-                    self._last_context = 'cooking'
-                elif any(word in user_input.lower() for word in ['party', 'celebration', 'event']):
-                    self._last_context = 'party'
-                else:
-                    self._last_context = 'general'
-                
-                # Always submit complex queries to background processing
-                logger.info("Routing to planner team for complex processing")
-                logger.info("Submitting complex query to background processing")
-                job_id = await self.background_processor.submit_job(user_input)
-                
-                # Give immediate feedback
-                yield "I've received your request and I'm working on it in the background. "
-                yield "I can still help you with other questions while I process that. "
-                yield f"Your request has been queued (Job ID: {job_id[:8]})."
-                    
+            # Use the Memory.from_config approach like in list_memories.py
+            config = {
+                "vector_store": {
+                    "provider": "chroma",
+                    "config": {
+                        "collection_name": "casper_memories",
+                        "path": "/home/chamz210/casper_0.3/casper/memory_db/chroma_db",
+                    }
+                },
+                "embedder": {
+                    "provider": "openai",
+                    "config": {
+                        "model": "text-embedding-3-small",
+                    }
+                },
+                "llm": {
+                    "provider": "openai",
+                    "config": {
+                        "model": "gpt-4o-mini",
+                    }
+                },
+                "history_db_path": "/home/chamz210/casper_0.3/casper/memory_db/mem0_history.db",
+            }
+            
+            memory = Memory.from_config(config_dict=config)
+            
+            # Smart reranking: only for complex queries (6+ words)
+            use_rerank = len(query.split()) > 5
+            
+            # Get more candidates if reranking (to give reranker better choices)
+            candidate_limit = limit * 3 if use_rerank else limit
+            
+            # ✨ Search with user_id filter
+            result = memory.search(
+                query=query,
+                user_id=user_id,  # Filter by speaker
+                limit=candidate_limit,
+                rerank=use_rerank
+            )
+            
+            # Get top N after reranking
+            all_results = result.get('results', [])
+            top_results = all_results[:limit]
+            
+            logger.debug(f"📊 Memory search returned {len(top_results)} results (reranked: {use_rerank})")
+            
+            # Extract memory text from results
+            memories = []
+            if top_results:
+                for mem in top_results:
+                    if isinstance(mem, dict) and 'memory' in mem:
+                        memories.append(mem['memory'])
+                    elif isinstance(mem, str):
+                        memories.append(mem)
+            
+            return memories
+            
         except Exception as e:
-            logger.error(f"Error in process_user_input: {e}")
-            yield f"I encountered an error processing your request: {str(e)}"
+            logger.error(f"Error searching memories: {e}", exc_info=True)
+            return []
+    
+    async def _store_memory_for_user(
+        self,
+        user_input: str,
+        agent_response: str,
+        user_id: str = "casper_user",
+        user_name: str = "User"
+    ):
+        """Store memory for specific user with graph relationships."""
+        if not self.memory_service:
+            return
+        
+        # ✨ Don't store memories for unknown speakers (those with default Speaker_XX names)
+        if user_name.startswith("Speaker_"):
+            logger.info(f"⏭️ Skipping memory storage for unknown speaker {user_id} - waiting for proper introduction")
+            return
+        
+        # Build conversation message
+        conversation = f"{user_name}: {user_input}\nCasper: {agent_response}"
+        
+        # ✨ For graph extraction, only pass user statements (not AI suggestions)
+        # This prevents the graph from being polluted with hypothetical relationships
+        # from the AI's responses instead of actual user facts
+        messages = [
+            {"role": "user", "content": user_input}
+        ]
+        
+        # ✨ Detect graph relationships - only from user's actual statements
+        enable_graph = self._should_enable_graph(user_input)  # Changed from conversation
+        
+        # ✨ Add speaker metadata (convert lists to strings for ChromaDB)
+        metadata = {
+            "speaker_id": user_id,
+            "speaker_name": user_name,
+            "timestamp": datetime.now().isoformat(),
+            "conversation_participants": ",".join(list(self.all_users.keys())),  # Convert to comma-separated string
+            "agent_response": agent_response  # Store agent response in metadata, not in graph extraction
+        }
+        
+        logger.info(f"📤 Queuing memory for {user_name} (ID: {user_id}, graph: {enable_graph})")
+        
+        # Queue memory write (non-blocking)
+        self.memory_service.queue_memory_write(
+            messages=messages,
+            user_id=user_id,  # Store per speaker
+            metadata=metadata,
+            enable_graph=enable_graph
+        )
+    
+    def cleanup(self):
+        """Cleanup resources when shutting down."""
+        if self.memory_service:
+            logger.info("Stopping memory service...")
+            self.memory_service.stop()
+    
+    async def start_background_processing(self):
+        """Start background processing tasks (placeholder for compatibility)."""
+        # Background processor is already started in __init__
+        logger.info("✅ Background processing ready")
+    
+    def set_user_input_callback(self, callback):
+        """Set callback function for user input requests."""
+        self.user_input_callback = callback
+        logger.info("✅ User input callback registered")
+    
+    async def _user_input_handler(self, prompt: str, cancellation_token: CancellationToken = None) -> str:
+        """
+        Handle user input requests from the planner team.
+        In voice mode, we can't wait for typed input, so we instruct the planner
+        to continue with available information or make reasonable assumptions.
+        """
+        logger.info(f"🤔 USER INPUT REQUESTED: {prompt}")
+        
+        # In voice mode, we can't pause and wait for typed input
+        # Return a response that tells the planner to proceed with available information
+        return f"I don't have additional information right now. Please provide your best answer based on what we've discussed, or let me know what specific information you need and I can ask the user in my next response."
 
 
 # =============================================================================
-# Global Router Instance
+# Singleton Instance Management
 # =============================================================================
-_agent_router = None
+
+_agent_router_instance = None
 
 def get_agent_router() -> AgentRouter:
-    """Get or create the global agent router instance."""
-    global _agent_router
-    if _agent_router is None:
-        _agent_router = AgentRouter()
-    return _agent_router
+    """Get or create the singleton AgentRouter instance."""
+    global _agent_router_instance
+    if _agent_router_instance is None:
+        _agent_router_instance = AgentRouter()
+    return _agent_router_instance

@@ -19,6 +19,7 @@ env_path = Path(__file__).parent / '.env'
 load_dotenv(dotenv_path=env_path)
 
 from mem0 import Memory
+import atexit
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -34,13 +35,14 @@ class MemoryService:
         self.memory_queue = queue.Queue()
         self.worker_thread = None
         self.running = False
+        self.shutting_down = False  # Flag to reject new writes during shutdown
         self.memory = None
         self._lock = threading.Lock()
         
         logger.info("📝 Memory Service initialized")
     
     def initialize_memory(self):
-        """Initialize the Mem0 memory system."""
+        """Initialize the Mem0 memory system with Kuzu graph support."""
         try:
             config = {
                 "vector_store": {
@@ -48,6 +50,12 @@ class MemoryService:
                     "config": {
                         "collection_name": "casper_memories",
                         "path": "/home/chamz210/casper_0.3/casper/memory_db/chroma_db",
+                    }
+                },
+                "graph_store": {
+                    "provider": "kuzu",
+                    "config": {
+                        "db": "/home/chamz210/casper_0.3/casper/memory_db/kuzu_graph.db"
                     }
                 },
                 "embedder": {
@@ -62,12 +70,22 @@ class MemoryService:
                         "model": "gpt-4o-mini",
                     }
                 },
+                "reranker": {
+                    "provider": "sentence_transformer",
+                    "config": {
+                        "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+                        "device": "cpu",
+                        "max_length": 256
+                    }
+                },
                 "history_db_path": "/home/chamz210/casper_0.3/casper/memory_db/mem0_history.db",
             }
             
             self.memory = Memory.from_config(config_dict=config)
-            logger.info("✅ Mem0 memory system initialized in worker thread")
+            logger.info("✅ Mem0 memory system initialized in worker thread with Kuzu graph + Reranker")
             logger.info(f"   ChromaDB: /home/chamz210/casper_0.3/casper/memory_db/chroma_db")
+            logger.info(f"   Kuzu Graph: /home/chamz210/casper_0.3/casper/memory_db/kuzu_graph.db")
+            logger.info(f"   Reranker: sentence_transformer (cross-encoder/ms-marco-MiniLM-L-6-v2)")
             logger.info(f"   History DB: /home/chamz210/casper_0.3/casper/memory_db/mem0_history.db")
             
         except Exception as e:
@@ -84,7 +102,8 @@ class MemoryService:
         self.worker_thread = threading.Thread(
             target=self._worker_loop,
             name="MemoryWorker",
-            daemon=True
+            # Do NOT make this a daemon thread; we want to join it on shutdown
+            daemon=False
         )
         self.worker_thread.start()
         logger.info("🚀 Memory service worker thread started")
@@ -94,15 +113,49 @@ class MemoryService:
         if not self.running:
             return
         
-        logger.info("🛑 Stopping memory service...")
+        # Set shutdown flag IMMEDIATELY to reject new writes
+        self.shutting_down = True
+        
+        # Check if there are pending tasks
+        pending_count = self.memory_queue.qsize()
+        if pending_count > 0:
+            logger.info(f"🛑 Stopping memory service... ({pending_count} pending tasks)")
+            logger.info("⏳ Waiting for pending memory writes to complete...")
+        else:
+            logger.info("🛑 Stopping memory service...")
+        
         self.running = False
         
         # Send stop signal
         self.memory_queue.put(None)
         
-        # Wait for worker to finish
-        if self.worker_thread:
-            self.worker_thread.join(timeout=5.0)
+        # Wait for worker to finish processing queued tasks
+        try:
+            # Wait up to 15s for the worker to drain the queue and exit
+            if self.worker_thread:
+                logger.info("⏳ Waiting for memory worker thread to finish...")
+                self.worker_thread.join(timeout=15.0)
+                if self.worker_thread.is_alive():
+                    logger.warning("⚠️ Memory worker thread did not exit within 15s - forcing shutdown")
+                else:
+                    logger.info("✓ Memory worker thread exited cleanly")
+        except Exception:
+            logger.exception("Error while joining memory worker thread")
+        
+        # Explicitly cleanup memory object to close database connections
+        try:
+            if self.memory:
+                # Force close any open database connections
+                if hasattr(self.memory, 'graph_store') and hasattr(self.memory.graph_store, 'client'):
+                    logger.info("🔌 Closing Kuzu database connection...")
+                    # Kuzu database cleanup happens automatically when connection is destroyed
+                    del self.memory.graph_store.client
+                
+                # Clear the memory object
+                self.memory = None
+                logger.info("✅ Memory object cleaned up")
+        except Exception:
+            logger.exception("Error during memory cleanup")
         
         logger.info("✅ Memory service stopped")
     
@@ -126,8 +179,8 @@ class MemoryService:
                     logger.info("🛑 Received shutdown signal")
                     break
                 
-                # Process the memory task
-                self._process_task(task)
+                # Process the memory task (synchronous call)
+                self._process_task_sync(task)
                 self.memory_queue.task_done()
                 
             except queue.Empty:
@@ -139,9 +192,9 @@ class MemoryService:
         
         logger.info("Memory worker thread exiting")
     
-    def _process_task(self, task: Dict[str, Any]):
+    def _process_task_sync(self, task: Dict[str, Any]):
         """
-        Process a single memory task.
+        Process a single memory task (synchronous version for worker thread).
         
         Args:
             task: Dictionary with task details (type, data, etc.)
@@ -155,17 +208,33 @@ class MemoryService:
                 messages = task.get("messages", [])
                 user_id = task.get("user_id", "casper_user")
                 metadata = task.get("metadata", {})
+                enable_graph = task.get("enable_graph", False) or metadata.get("enable_graph", False)
                 
                 logger.info(f"📝 Adding memory for user: {user_id}")
                 
-                # Call Mem0 to add memory
-                result = self.memory.add(messages, user_id=user_id, metadata=metadata)
-                
+                # Normalize content for mem0.add
+                # mem0.add may accept either a raw string or list of messages
+                result = None
+                try:
+                    result = self.memory.add(messages, user_id=user_id, metadata=metadata)
+                except TypeError:
+                    # Fallback: if messages is a list of dicts, join into a single string
+                    if isinstance(messages, list):
+                        joined = "\n".join([m.get('content', str(m)) if isinstance(m, dict) else str(m) for m in messages])
+                        result = self.memory.add(joined, user_id=user_id, metadata=metadata)
+                    else:
+                        result = self.memory.add(str(messages), user_id=user_id, metadata=metadata)
+
                 duration = time.time() - start_time
                 logger.info(f"✅ Memory added successfully in {duration:.2f}s")
-                
+
                 if duration > 3.0:
                     logger.warning(f"⚠️ Slow memory write: {duration:.2f}s")
+
+                # Graph extraction is now handled automatically by Mem0 when graph_store is configured
+                # The enable_graph flag is used for detection but extraction happens automatically
+                if enable_graph:
+                    logger.info(f"🕸️ Graph extraction enabled - Mem0 will automatically extract entities/relations")
                 
             elif task_type == "consolidate":
                 # Periodic consolidation/cleanup task
@@ -188,7 +257,8 @@ class MemoryService:
         self,
         messages: List[Dict[str, str]],
         user_id: str = "casper_user",
-        metadata: Dict[str, Any] = None
+        metadata: Dict[str, Any] = None,
+        enable_graph: bool = False
     ):
         """
         Queue a memory write operation (non-blocking).
@@ -198,8 +268,9 @@ class MemoryService:
             user_id: User identifier
             metadata: Optional metadata to attach
         """
-        if not self.running:
-            logger.warning("⚠️ Memory service not running - cannot queue write")
+        # Reject new writes if shutting down OR not running
+        if self.shutting_down or not self.running:
+            logger.warning("⚠️ Memory service shutting down - rejecting new write")
             return
         
         task = {
@@ -207,6 +278,7 @@ class MemoryService:
             "messages": messages,
             "user_id": user_id,
             "metadata": metadata or {},
+            "enable_graph": enable_graph,
             "timestamp": datetime.now().isoformat()
         }
         
@@ -266,6 +338,19 @@ def get_memory_service() -> MemoryService:
                 _memory_service = MemoryService()
     
     return _memory_service
+
+
+# Ensure the global memory service is stopped cleanly on interpreter exit
+def _shutdown_memory_service_on_exit():
+    global _memory_service
+    try:
+        if _memory_service is not None:
+            logger.info("atexit: stopping global memory service")
+            _memory_service.stop()
+    except Exception:
+        logger.exception("Error during atexit memory service shutdown")
+
+atexit.register(_shutdown_memory_service_on_exit)
 
 
 # =============================================================================

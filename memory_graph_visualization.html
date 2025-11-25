@@ -1,0 +1,546 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Casper Memory Graph Visualization</title>
+    <script type="text/javascript" src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
+    <style type="text/css">
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            margin: 0;
+            padding: 20px;
+            background: #1a1a1a;
+            color: #fff;
+        }
+        
+        #header {
+            text-align: center;
+            margin-bottom: 20px;
+        }
+        
+        h1 {
+            color: #4ECDC4;
+            margin: 0;
+            padding: 10px;
+        }
+        
+        #stats {
+            background: #2a2a2a;
+            padding: 15px;
+            border-radius: 8px;
+            margin-bottom: 20px;
+            display: flex;
+            justify-content: space-around;
+            flex-wrap: wrap;
+        }
+        
+        .stat {
+            margin: 10px;
+        }
+        
+        .stat-label {
+            color: #95A5A6;
+            font-size: 12px;
+        }
+        
+        .stat-value {
+            color: #4ECDC4;
+            font-size: 24px;
+            font-weight: bold;
+        }
+        
+        #legend {
+            background: #2a2a2a;
+            padding: 15px;
+            border-radius: 8px;
+            margin-bottom: 20px;
+        }
+        
+        .legend-item {
+            display: inline-block;
+            margin: 5px 15px;
+        }
+        
+        .legend-color {
+            display: inline-block;
+            width: 20px;
+            height: 20px;
+            border-radius: 50%;
+            margin-right: 5px;
+            vertical-align: middle;
+        }
+        
+        #mynetwork {
+            width: 100%;
+            height: 700px;
+            border: 1px solid #444;
+            border-radius: 8px;
+            background: #2a2a2a;
+        }
+        
+        #controls {
+            margin-top: 20px;
+            text-align: center;
+        }
+        
+        button {
+            background: #4ECDC4;
+            color: #1a1a1a;
+            border: none;
+            padding: 10px 20px;
+            margin: 5px;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 14px;
+            font-weight: bold;
+        }
+        
+        button:hover {
+            background: #45B8B0;
+        }
+    </style>
+</head>
+<body>
+    <div id="header">
+        <h1>🧠 Casper Memory Graph Visualization</h1>
+    </div>
+    
+    <div id="stats">
+        <div class="stat">
+            <div class="stat-label">Total Nodes</div>
+            <div class="stat-value">15</div>
+        </div>
+        <div class="stat">
+            <div class="stat-label">Total Relationships</div>
+            <div class="stat-value">12</div>
+        </div>
+        <div class="stat">
+            <div class="stat-label">Unique Users</div>
+            <div class="stat-value">1</div>
+        </div>
+    </div>
+    
+    <div id="legend">
+        <strong>Speaker Legend:</strong>
+        <div class="legend-item">
+            <span class="legend-color" style="background: #FF6B6B;"></span>
+            <span>S1 (Chamath)</span>
+        </div>
+        <div class="legend-item">
+            <span class="legend-color" style="background: #4ECDC4;"></span>
+            <span>S2 (Sarah)</span>
+        </div>
+        <div class="legend-item">
+            <span class="legend-color" style="background: #95E1D3;"></span>
+            <span>S3</span>
+        </div>
+        <div class="legend-item">
+            <span class="legend-color" style="background: #F38181;"></span>
+            <span>S4 (Richards)</span>
+        </div>
+        <div class="legend-item">
+            <span class="legend-color" style="background: #AA96DA;"></span>
+            <span>S5</span>
+        </div>
+        <div class="legend-item">
+            <span class="legend-color" style="background: #FCBAD3;"></span>
+            <span>S6</span>
+        </div>
+    </div>
+    
+    <div id="mynetwork"></div>
+    
+    <div id="controls">
+        <button onclick="network.fit();">Fit View</button>
+        <button onclick="togglePhysics();">Toggle Physics</button>
+        <button onclick="network.stabilize();">Stabilize</button>
+    </div>
+    
+    <script type="text/javascript">
+        // Create network data
+        var nodes = new vis.DataSet([
+        {
+                "id": 0,
+                "label": "sumant_sharma",
+                "title": "sumant_sharma\nUser: S1\nMentions: 2",
+                "color": "#FF6B6B",
+                "size": 14,
+                "font": {
+                        "size": 12
+                }
+        },
+        {
+                "id": 1,
+                "label": "user_id:_s1",
+                "title": "user_id:_s1\nUser: S1\nMentions: 9",
+                "color": "#FF6B6B",
+                "size": 30,
+                "font": {
+                        "size": 12
+                }
+        },
+        {
+                "id": 2,
+                "label": "sumanth",
+                "title": "sumanth\nUser: S1\nMentions: 2",
+                "color": "#FF6B6B",
+                "size": 14,
+                "font": {
+                        "size": 12
+                }
+        },
+        {
+                "id": 3,
+                "label": "c_h_a_m_a_t_h",
+                "title": "c_h_a_m_a_t_h\nUser: S1\nMentions: 3",
+                "color": "#FF6B6B",
+                "size": 16,
+                "font": {
+                        "size": 12
+                }
+        },
+        {
+                "id": 4,
+                "label": "samant_sharma",
+                "title": "samant_sharma\nUser: S1\nMentions: 2",
+                "color": "#FF6B6B",
+                "size": 14,
+                "font": {
+                        "size": 12
+                }
+        },
+        {
+                "id": 5,
+                "label": "my",
+                "title": "my\nUser: S1\nMentions: 1",
+                "color": "#FF6B6B",
+                "size": 12,
+                "font": {
+                        "size": 12
+                }
+        },
+        {
+                "id": 6,
+                "label": "leo",
+                "title": "leo\nUser: S1\nMentions: 2",
+                "color": "#FF6B6B",
+                "size": 14,
+                "font": {
+                        "size": 12
+                }
+        },
+        {
+                "id": 7,
+                "label": "shih_tzu",
+                "title": "shih_tzu\nUser: S1\nMentions: 1",
+                "color": "#FF6B6B",
+                "size": 12,
+                "font": {
+                        "size": 12
+                }
+        },
+        {
+                "id": 8,
+                "label": "12_years",
+                "title": "12_years\nUser: S1\nMentions: 1",
+                "color": "#FF6B6B",
+                "size": 12,
+                "font": {
+                        "size": 12
+                }
+        },
+        {
+                "id": 9,
+                "label": "sara",
+                "title": "sara\nUser: S1\nMentions: 1",
+                "color": "#FF6B6B",
+                "size": 12,
+                "font": {
+                        "size": 12
+                }
+        },
+        {
+                "id": 10,
+                "label": "oshawa",
+                "title": "oshawa\nUser: S1\nMentions: 2",
+                "color": "#FF6B6B",
+                "size": 14,
+                "font": {
+                        "size": 12
+                }
+        },
+        {
+                "id": 11,
+                "label": "ontario",
+                "title": "ontario\nUser: S1\nMentions: 1",
+                "color": "#FF6B6B",
+                "size": 12,
+                "font": {
+                        "size": 12
+                }
+        },
+        {
+                "id": 12,
+                "label": "soccer",
+                "title": "soccer\nUser: S1\nMentions: 1",
+                "color": "#FF6B6B",
+                "size": 12,
+                "font": {
+                        "size": 12
+                }
+        },
+        {
+                "id": 13,
+                "label": "cricket",
+                "title": "cricket\nUser: S1\nMentions: 1",
+                "color": "#FF6B6B",
+                "size": 12,
+                "font": {
+                        "size": 12
+                }
+        },
+        {
+                "id": 14,
+                "label": "chess",
+                "title": "chess\nUser: S1\nMentions: 1",
+                "color": "#FF6B6B",
+                "size": 12,
+                "font": {
+                        "size": 12
+                }
+        }
+]);
+        
+        var edges = new vis.DataSet([
+        {
+                "from": 1,
+                "to": 2,
+                "label": "has_name",
+                "arrows": "to",
+                "title": "user_id:_s1 --[has_name]--> sumanth",
+                "font": {
+                        "size": 10,
+                        "align": "middle"
+                }
+        },
+        {
+                "from": 1,
+                "to": 3,
+                "label": "has_name",
+                "arrows": "to",
+                "title": "user_id:_s1 --[has_name]--> c_h_a_m_a_t_h",
+                "font": {
+                        "size": 10,
+                        "align": "middle"
+                }
+        },
+        {
+                "from": 1,
+                "to": 5,
+                "label": "has_name",
+                "arrows": "to",
+                "title": "user_id:_s1 --[has_name]--> my",
+                "font": {
+                        "size": 10,
+                        "align": "middle"
+                }
+        },
+        {
+                "from": 1,
+                "to": 9,
+                "label": "girlfriend",
+                "arrows": "to",
+                "title": "user_id:_s1 --[girlfriend]--> sara",
+                "font": {
+                        "size": 10,
+                        "align": "middle"
+                }
+        },
+        {
+                "from": 1,
+                "to": 10,
+                "label": "lives_in",
+                "arrows": "to",
+                "title": "user_id:_s1 --[lives_in]--> oshawa",
+                "font": {
+                        "size": 10,
+                        "align": "middle"
+                }
+        },
+        {
+                "from": 1,
+                "to": 12,
+                "label": "plays",
+                "arrows": "to",
+                "title": "user_id:_s1 --[plays]--> soccer",
+                "font": {
+                        "size": 10,
+                        "align": "middle"
+                }
+        },
+        {
+                "from": 1,
+                "to": 13,
+                "label": "plays",
+                "arrows": "to",
+                "title": "user_id:_s1 --[plays]--> cricket",
+                "font": {
+                        "size": 10,
+                        "align": "middle"
+                }
+        },
+        {
+                "from": 1,
+                "to": 14,
+                "label": "plays",
+                "arrows": "to",
+                "title": "user_id:_s1 --[plays]--> chess",
+                "font": {
+                        "size": 10,
+                        "align": "middle"
+                }
+        },
+        {
+                "from": 4,
+                "to": 4,
+                "label": "not_equal_to",
+                "arrows": "to",
+                "title": "samant_sharma --[not_equal_to]--> samant_sharma",
+                "font": {
+                        "size": 10,
+                        "align": "middle"
+                }
+        },
+        {
+                "from": 6,
+                "to": 7,
+                "label": "is_a",
+                "arrows": "to",
+                "title": "leo --[is_a]--> shih_tzu",
+                "font": {
+                        "size": 10,
+                        "align": "middle"
+                }
+        },
+        {
+                "from": 6,
+                "to": 8,
+                "label": "is",
+                "arrows": "to",
+                "title": "leo --[is]--> 12_years",
+                "font": {
+                        "size": 10,
+                        "align": "middle"
+                }
+        },
+        {
+                "from": 10,
+                "to": 11,
+                "label": "located_in",
+                "arrows": "to",
+                "title": "oshawa --[located_in]--> ontario",
+                "font": {
+                        "size": 10,
+                        "align": "middle"
+                }
+        }
+]);
+        
+        // Create network
+        var container = document.getElementById('mynetwork');
+        var data = {
+            nodes: nodes,
+            edges: edges
+        };
+        
+        var options = {
+            nodes: {
+                shape: 'dot',
+                scaling: {
+                    min: 10,
+                    max: 30
+                },
+                font: {
+                    size: 12,
+                    color: '#ffffff'
+                },
+                borderWidth: 2,
+                shadow: true
+            },
+            edges: {
+                width: 2,
+                color: {
+                    color: '#848484',
+                    highlight: '#4ECDC4',
+                    hover: '#4ECDC4'
+                },
+                arrows: {
+                    to: {
+                        enabled: true,
+                        scaleFactor: 0.5
+                    }
+                },
+                smooth: {
+                    type: 'continuous',
+                    roundness: 0.5
+                },
+                font: {
+                    color: '#ffffff',
+                    size: 10,
+                    strokeWidth: 3,
+                    strokeColor: '#2a2a2a'
+                }
+            },
+            physics: {
+                enabled: true,
+                barnesHut: {
+                    gravitationalConstant: -8000,
+                    centralGravity: 0.3,
+                    springLength: 200,
+                    springConstant: 0.04,
+                    damping: 0.09,
+                    avoidOverlap: 0.1
+                },
+                stabilization: {
+                    enabled: true,
+                    iterations: 1000,
+                    updateInterval: 25
+                }
+            },
+            interaction: {
+                hover: true,
+                tooltipDelay: 100,
+                zoomView: true,
+                dragView: true
+            }
+        };
+        
+        var network = new vis.Network(container, data, options);
+        
+        var physicsEnabled = true;
+        function togglePhysics() {
+            physicsEnabled = !physicsEnabled;
+            network.setOptions({ physics: { enabled: physicsEnabled } });
+        }
+        
+        // Highlight connected nodes on click
+        network.on("click", function (params) {
+            if (params.nodes.length > 0) {
+                var nodeId = params.nodes[0];
+                var connectedNodes = network.getConnectedNodes(nodeId);
+                var connectedEdges = network.getConnectedEdges(nodeId);
+                
+                // Highlight logic
+                console.log('Selected node:', nodeId);
+                console.log('Connected nodes:', connectedNodes);
+            }
+        });
+        
+        // Log when stabilization is done
+        network.on("stabilizationIterationsDone", function () {
+            console.log("Graph stabilization complete");
+            network.setOptions({ physics: false });
+        });
+    </script>
+</body>
+</html>

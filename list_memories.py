@@ -206,7 +206,7 @@ async def delete_memory(memory_id: str):
         logger.error(f"Error deleting memory: {e}", exc_info=True)
 
 
-async def reset_all_memories():
+async def reset_all_memories(force: bool = False):
     """Delete ALL memories from the database."""
     
     try:
@@ -242,35 +242,42 @@ async def reset_all_memories():
         
         if not result or not result.get('results'):
             print("\n⚠️  No memories to reset.\n")
-            return
+        else:
+            all_memories = result['results']
+            total = len(all_memories)
+            
+            # Confirm before deleting (unless force flag)
+            if not force:
+                print(f"\n⚠️  WARNING: About to delete {total} memories!")
+                confirm = input("Type 'YES' to confirm: ")
+                
+                if confirm != "YES":
+                    print("❌ Reset cancelled.\n")
+                    return
+            
+            # Delete each memory
+            logger.info(f"Deleting {total} memories...")
+            deleted = 0
+            
+            for mem in all_memories:
+                try:
+                    memory_id = mem.get('id')
+                    if memory_id:
+                        memory.delete(memory_id=memory_id)
+                        deleted += 1
+                        print(f"🗑️  Deleted memory {deleted}/{total}")
+                except Exception as e:
+                    logger.error(f"Failed to delete {memory_id}: {e}")
+            
+            print(f"\n✅ Successfully deleted {deleted}/{total} vector memories.")
         
-        all_memories = result['results']
-        total = len(all_memories)
+        # Also clear the local graph store
+        from memory_graph import clear_graph
+        cleared_graph = clear_graph()
+        if cleared_graph:
+            print("✅ Successfully cleared local graph memory.")
         
-        # Confirm before deleting
-        print(f"\n⚠️  WARNING: About to delete {total} memories!")
-        confirm = input("Type 'YES' to confirm: ")
-        
-        if confirm != "YES":
-            print("❌ Reset cancelled.\n")
-            return
-        
-        # Delete each memory
-        logger.info(f"Deleting {total} memories...")
-        deleted = 0
-        
-        for mem in all_memories:
-            try:
-                memory_id = mem.get('id')
-                if memory_id:
-                    memory.delete(memory_id=memory_id)
-                    deleted += 1
-                    print(f"🗑️  Deleted memory {deleted}/{total}")
-            except Exception as e:
-                logger.error(f"Failed to delete {memory_id}: {e}")
-        
-        print(f"\n✅ Successfully deleted {deleted}/{total} memories.")
-        print("🔄 Memory database has been reset.\n")
+        print("🔄 All memory systems have been reset.\n")
         
     except Exception as e:
         logger.error(f"Error resetting memories: {e}", exc_info=True)
@@ -284,8 +291,9 @@ def main():
         print("\nUsage:")
         print("  python list_memories.py list              # List all memories")
         print("  python list_memories.py search <query>    # Search memories")
-        print("  python list_memories.py delete <id>       # Delete a memory")
-        print("  python list_memories.py reset             # Delete ALL memories (with confirmation)")
+        print("  python list_memories.py delete <id>       # Delete a memory by ID")
+        print("  python list_memories.py reset             # Delete all memories (requires confirmation)")
+        print("  python list_memories.py reset --force     # Delete all memories (no confirmation)")
         print()
         sys.exit(1)
     
@@ -306,7 +314,8 @@ def main():
         memory_id = sys.argv[2]
         asyncio.run(delete_memory(memory_id))
     elif command == "reset":
-        asyncio.run(reset_all_memories())
+        force = "--force" in sys.argv
+        asyncio.run(reset_all_memories(force=force))
     else:
         print(f"Unknown command: {command}")
         print("Valid commands: list, search, delete, reset")

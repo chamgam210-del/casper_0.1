@@ -8,6 +8,12 @@ from dotenv import load_dotenv
 import os
 from typing import AsyncIterable
 import logging
+import signal
+import sys
+import asyncio
+import time
+import threading
+import atexit
 
 # LiveKit core components for voice agent functionality
 from livekit import agents
@@ -28,6 +34,65 @@ load_dotenv()
 # Configure detailed logging for debugging agent behavior
 logging.basicConfig(level=logging.INFO)  # Changed from DEBUG to INFO
 logger = logging.getLogger(__name__)
+
+# =============================================================================
+# Force Exit Timer on Shutdown
+# =============================================================================
+shutdown_timer = None
+shutdown_started = False
+first_interrupt_time = None
+
+def force_exit_handler(signum, frame):
+    """Handle Ctrl+C with immediate force exit option."""
+    global first_interrupt_time
+    
+    if first_interrupt_time is None:
+        # First Ctrl+C - start graceful shutdown
+        first_interrupt_time = time.time()
+        print("\n🛑 Shutting down gracefully...")
+        print("💡 Press Ctrl+C again within 5 seconds to force immediate exit")
+        
+        # Start a timer to auto-force-exit after 15 seconds
+        def auto_force_exit():
+            time.sleep(15)
+            print("\n⏱️ Shutdown timeout (15s) - forcing exit...")
+            os._exit(0)
+        
+        timer = threading.Thread(target=auto_force_exit, daemon=True)
+        timer.start()
+        
+        # Let Python continue with normal shutdown
+        return
+    else:
+        # Second Ctrl+C - force exit immediately
+        elapsed = time.time() - first_interrupt_time
+        print(f"\n⚡ Force exit after {elapsed:.1f}s")
+        os._exit(0)
+
+# Install signal handler BEFORE any other imports that might override it
+signal.signal(signal.SIGINT, force_exit_handler)
+signal.signal(signal.SIGTERM, force_exit_handler)
+
+# Old atexit approach (keeping as backup)
+def start_shutdown_timer():
+    """Backup timer started by atexit."""
+    global shutdown_timer, shutdown_started
+    
+    if shutdown_started:
+        return
+    
+    shutdown_started = True
+    
+    def force_exit_after_timeout():
+        time.sleep(20)  # Longer timeout as backup
+        logger.warning("⚠️ Atexit timeout (20s) - forcing exit...")
+        os._exit(0)
+    
+    shutdown_timer = threading.Thread(target=force_exit_after_timeout, daemon=True)
+    shutdown_timer.start()
+
+# Register atexit to start timer when shutdown begins
+atexit.register(start_shutdown_timer)
 
 # Reduce verbosity of specific loggers
 logging.getLogger("autogen_core.events").setLevel(logging.WARNING)
@@ -57,6 +122,10 @@ class AutoGenBridgeAgent(Agent):
         
         # Get the AutoGen manager instance
         self.autogen_manager = get_autogen_manager()
+        
+        # ✨ Multi-user tracking
+        self.current_speaker = None
+        self.speaker_metadata = {}  # Track speaker info from STT
 
     async def llm_node(
         self,
@@ -90,11 +159,33 @@ class AutoGenBridgeAgent(Agent):
         # LiveKit maintains a chat context with all conversation history.
         # We need to find the most recent user message (from STT) to respond to.
         user_text = None
+        speaker_id = None
+        
         for item in reversed(chat_ctx.items):  # Search backwards for latest message
             logger.debug(f"Chat item: type={item.type}, role={getattr(item, 'role', None)}")
             if item.type == "message" and item.role == "user":
-                user_text = item.text_content
-                logger.debug(f"Found user text: '{user_text}'")
+                raw_text = item.text_content
+                
+                # ✨ PARSE SPEAKER ID FROM FORMATTED TEXT
+                # Format: "[Speaker S1] message" or "[Speaker S2] message"
+                import re
+                speaker_match = re.match(r'\[Speaker (S\d+)\]\s*(.*)', raw_text)
+                
+                if speaker_match:
+                    speaker_id = speaker_match.group(1)  # e.g., "S1", "S2"
+                    user_text = speaker_match.group(2)   # The actual message
+                    logger.info(f"🎤 Speaker detected: {speaker_id}")
+                    
+                    # Update current speaker
+                    if speaker_id != self.current_speaker:
+                        self.current_speaker = speaker_id
+                        logger.info(f"🎤 Speaker changed: {self.current_speaker}")
+                else:
+                    # No speaker tag, use raw text
+                    user_text = raw_text
+                    speaker_id = None
+                
+                logger.debug(f"Found user text: '{user_text}' from speaker: {speaker_id}")
                 break
 
         # If no user message found, return empty generator (no response needed)
@@ -105,13 +196,68 @@ class AutoGenBridgeAgent(Agent):
                     yield ""  # pragma: no cover
             return _empty()
 
-        logger.info(f"Processing user input: '{user_text}'")
+        # Build speaker context for logging
+        speaker_name = f"Speaker {speaker_id}" if speaker_id else "unknown"
+        logger.info(f"Processing user input: '{user_text}' (speaker: {speaker_name})")
 
-        # =================================================================
-        # Step 1.5: Check if this is a response to a pending question
-        # =================================================================
-        # If there are pending questions from the planner team, treat this as a response
-        # Also check if this looks like a chess-related response (rating, tactics, etc.)
+        # ✨ Notify autogen_manager about current speaker
+        if speaker_id is not None:
+            self.autogen_manager.set_current_speaker(speaker_id)
+
+        # Check for name identification pattern - ALWAYS check these first, regardless of pending intro
+        name_patterns = [
+            r"\bmy name is (\w+)\b",
+            r"\bmy name'?s (\w+)\b",
+            r"\bi'?m (\w+)\b",
+            r"\bcall me (\w+)\b",
+            r"\bthis is (\w+)(?: speaking)?\b",
+        ]
+        
+        # Check for name patterns in ANY message from unknown speaker
+        if speaker_id is not None:
+            for pattern in name_patterns:
+                match = re.search(pattern, user_text.lower())
+                if match:
+                    identified_name = match.group(1).capitalize()
+                    # Check if this speaker is unknown (not yet identified)
+                    current_name = self.autogen_manager.speaker_map.get(speaker_id, f"Speaker_{speaker_id}")
+                    logger.info(f"🔍 Pattern matched! Name: {identified_name}, Current name: {current_name}")
+                    if current_name.startswith("Speaker_"):
+                        logger.info(f"👤 Name identified from pattern: {identified_name}")
+                        self.autogen_manager.identify_speaker(speaker_id, identified_name)
+                        
+                        async def _ack():
+                            yield f"Nice to meet you, {identified_name}! I'll remember that."
+                        return _ack()
+                    else:
+                        logger.info(f"⏭️ Speaker already identified as {current_name}, skipping")
+                    break  # Name already identified, skip
+        
+        # If we're waiting for a name intro and didn't find a pattern match, check for simple responses
+        if (speaker_id is not None and
+            self.autogen_manager.has_pending_intro() and 
+            self.autogen_manager.get_pending_speaker() == speaker_id):
+            
+            # Check if it's a simple one-word response (likely a name)
+            words = user_text.strip().split()
+            if len(words) == 1 and words[0].isalpha():
+                identified_name = words[0].capitalize()
+                logger.info(f"👤 Name identified (simple response): {identified_name}")
+                self.autogen_manager.identify_speaker(speaker_id, identified_name)
+                
+                async def _ack():
+                    yield f"Nice to meet you, {identified_name}! I'll remember that."
+                return _ack()
+            
+            # If no name detected, ask for it
+            logger.info(f"🆕 Asking speaker {speaker_id} for their name")
+            
+            async def _ask_name():
+                yield "Hello! I noticed you're a new voice. What's your name?"
+            
+            return _ask_name()
+
+        # Check for pending questions
         chess_keywords = ['rating', 'tactics', 'opening', 'endgame', 'beginner', 'intermediate', 'advanced', 'hundred', 'elo']
         is_chess_response = any(keyword in user_text.lower() for keyword in chess_keywords)
         
@@ -162,21 +308,29 @@ async def entrypoint(ctx: agents.JobContext):
     # Configure session with more responsive VAD settings
     logger.info("Configuring session...")
     
-    # Configure VAD to be more patient for complete sentences
+    # Configure VAD to capture speech earlier and be more sensitive to quieter voices
     vad = silero.VAD.load(
-        min_speech_duration=0.2,      # Longer speech required to start
-        min_silence_duration=1.5,     # Wait longer after speech ends  
-        prefix_padding_duration=0.3,  # Padding duration
-        activation_threshold=0.7,     # Higher threshold for clear speech
+        min_speech_duration=0.05,     # Very quick - start detecting speech immediately
+        min_silence_duration=0.6,     # Shorter wait for silence before finalizing  
+        prefix_padding_duration=0.6,  # More padding to capture start of speech
+        activation_threshold=0.3,     # Much lower = more sensitive to quiet speech
         max_buffered_speech=60.0,     # Max speech buffer
         sample_rate=16000,            # 16KHz sample rate
         force_cpu=True,               # Force CPU (better for Pi)
     )
     
-    # Speech-to-Text: Deepgram STT with speaker diarization
-    stt = deepgram.STT(
-        enable_diarization=True,  # Identify individual speakers
-        # Format: [Speaker S1] Hello
+    # Speech-to-Text: Speechmatics STT with speaker diarization
+    # Optimized for better accuracy and volume sensitivity
+    stt = speechmatics.STT(
+        operating_point="enhanced",  # Best accuracy (vs standard/turbo)
+        language="en",  # Primary language
+        enable_partials=True,  # Enable partial transcripts for faster response
+        enable_diarization=True,  # Enable speaker diarization
+        max_delay=2.5,  # Give more time to capture complete words
+        end_of_utterance_silence_trigger=0.8,  # Reduced - finalize quicker after speech ends
+        speaker_active_format="[Speaker {speaker_id}] {text}",  # Format for speaker ID in output
+        diarization_sensitivity=0.3,  # Lower = less aggressive speaker switching (reduce false speakers)
+        prefer_current_speaker=True,  # Prefer keeping same speaker to reduce false switches
     )
     
     # Language Model: OpenAI LLM (used as fallback, overridden by our AutoGen bridge)
@@ -225,7 +379,7 @@ async def entrypoint(ctx: agents.JobContext):
         logger.info(f"🤔 PLANNER TEAM QUESTION: {question}")
         try:
             await session.say(f"I need some clarification: {question}")
-            logger.info(f"🔊 CASPER TTS OUTPUT: 'I need some clarification: {question[:50]}...'")
+            logger.info(f"🔊 CASPER TTS OUTPUT: 'I need some clarification: {question}'")
         except Exception as e:
             logger.error(f"Error speaking question: {e}")
     
@@ -259,4 +413,23 @@ if __name__ == "__main__":
     - dev: Run in development mode with hot reload
     - connect --room <name>: Connect to a specific LiveKit room
     """
-    agents.cli.run_app(agents.WorkerOptions(entrypoint_fnc=entrypoint))
+    
+    # Print helpful startup message
+    print("=" * 70)
+    print("🚀 Starting Casper Voice Agent...")
+    print("=" * 70)
+    print("ℹ️  SHUTDOWN INSTRUCTIONS:")
+    print("   • Press Ctrl+C → Starts graceful shutdown (15s timeout)")
+    print("   • Press Ctrl+C again → Force immediate exit")
+    print("=" * 70)
+    print()
+    
+    try:
+        agents.cli.run_app(agents.WorkerOptions(entrypoint_fnc=entrypoint))
+    except KeyboardInterrupt:
+        logger.info("\n🛑 Shutting down gracefully...")
+        # The signal handler will take care of the rest
+    except Exception as e:
+        logger.exception(f"❌ Unexpected error: {e}")
+        sys.exit(1)
+
