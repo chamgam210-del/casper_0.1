@@ -1,12 +1,34 @@
 [project]
 name = "casper"
 version = "0.1.0"
-description = "Add your description here"
+description = "Voice AI assistant with long-term memory and multi-agent collaboration"
 readme = "README.md"
 requires-python = ">=3.12"
+keywords = ["voice-assistant", "livekit", "autogen", "mem0", "ai-agent", "speech-to-text", "knowledge-graph"]
+authors = [
+    {name = "Kasper M Chamat", email = "your-email@example.com"}
+]
+license = {text = "MIT"}
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
-    "livekit-agents[silero,speechmatics,turn-detector]~=1.2",
+    "autogen-agentchat>=0.7.5",
+    "autogen-core>=0.7.5",
+    "autogen-ext[openai]>=0.7.5",
+    "chromadb>=0.4.0",
+    "livekit-agents[deepgram,silero,speechmatics,turn-detector]~=1.2",
     "livekit-plugins-noise-cancellation~=0.2",
     "livekit-plugins-openai>=1.2.16",
+    "mem0ai>=1.0.0",
     "python-dotenv>=1.2.1",
+]
+
+[dependency-groups]
+dev = [
+    "debugpy>=1.8.17",
 ]

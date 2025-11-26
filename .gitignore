@@ -7,4 +7,37 @@ wheels/
 *.egg-info
 
 # Virtual environments
-.venv
+.venv/
+venv/
+env/
+
+# Environment variables (contains API keys!)
+.env
+.env.*
+!.env.example
+
+# Memory databases (personal data)
+memory_db/
+*.db
+*.db-shm
+*.db-wal
+*.db.shadow
+
+# Generated files
+memory_graph_visualization.html
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temporary test files
+test_output/
+temp/
