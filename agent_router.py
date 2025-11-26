@@ -28,6 +28,9 @@ from autogen_ext.memory.mem0 import Mem0Memory
 from memory_service import get_memory_service
 from memory_consolidation import MemoryConsolidator
 
+# MCP tools for web search
+from mcp_tools import get_web_search_tools
+
 # Configure logging
 logger = logging.getLogger(__name__)
 
@@ -148,6 +151,9 @@ class AgentRouter:
         self._setup_router_agent()
         self._setup_direct_answer_agent()
         self._setup_planner_team()
+        
+        # ✨ Initialize web searcher with MCP tools (async)
+        await self._initialize_web_searcher()
         
         # Initialize Mem0 memory system
         self._setup_memory()
@@ -508,7 +514,7 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             "planner",
             model_client=self._agent_client,
             memory=memory_list,
-            handoffs=["doer_executor", "synthesizer", "critic_verifier"],  # Removed user_proxy
+            handoffs=["web_searcher", "doer_executor", "synthesizer", "critic_verifier"],
             system_message="""You are a strategic task planner and decomposer.
             Your role: Break down complex requests into clear, actionable sub-tasks.
             
@@ -517,6 +523,7 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             2. Work with available information - make reasonable assumptions if needed
             3. Decompose into specific sub-tasks
             4. Delegate to appropriate specialists:
+               - Web Searcher: For web searches, browsing websites, finding information online
                - Doer/Executor: For API calls, file operations, concrete actions
                - Synthesizer: For writing final answers, removing jargon
                - Critic/Verifier: For quality checks and error detection
@@ -528,29 +535,8 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             Handoff to ONE agent at a time with specific instructions.""",
         )
         
-        # Remove UserProxyAgent from handoffs for other agents
-        # Commenting out researcher to avoid handoff loops
-        # self.researcher = AssistantAgent(
-        #     "researcher", 
-        #     model_client=self._agent_client,
-        #     handoffs=["planner"],
-        #     tools=[web_search_mcp],
-        #     system_message="""You are a research specialist with MCP web search capabilities.
-        #     Your role: Gather information from reliable sources and provide proper citations.
-        #     
-        #     Responsibilities:
-        #     - Conduct thorough web research using MCP tools
-        #     - Verify information credibility and source reliability
-        #     - Provide proper citations and source attribution
-        #     - Cross-reference multiple sources for accuracy
-        #     - Summarize findings with source references
-        #     
-        #     Always cite sources in your research.
-        #     Format: [Source: URL - Title] for all information.
-        #     Prioritize high-credibility sources (academic, official, expert).
-        #     
-        #     Always handoff back to planner when research is complete.""",
-        # )
+        # ✨ NEW: Web Searcher with Playwright MCP browser automation
+        self.web_searcher = None  # Will be initialized async in initialize()
         
         # Update other agents similarly - remove user_proxy from handoffs
         self.doer_executor = AssistantAgent(
@@ -613,11 +599,79 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
         
         # Create team WITHOUT UserProxyAgent to avoid input requests in voice mode
         text_termination = TextMentionTermination("TERMINATE")
+        # Note: web_searcher will be added after async initialization
         self.planner_team = Swarm(
             participants=[self.planner, self.doer_executor, 
-                         self.synthesizer, self.critic_verifier],  # Removed user_proxy
+                         self.synthesizer, self.critic_verifier],
             termination_condition=text_termination
         )
+    
+    async def _initialize_web_searcher(self):
+        """Initialize web searcher agent with Playwright MCP tools (async)."""
+        try:
+            logger.info("🌐 Initializing web searcher with Playwright MCP...")
+            
+            # Get Playwright browser tools
+            web_tools = await get_web_search_tools()
+            
+            if not web_tools:
+                logger.warning("⚠️ No web search tools available - web searcher will be limited")
+                web_tools = []
+            
+            # Create web searcher agent with browser automation tools
+            self.web_searcher = AssistantAgent(
+                "web_searcher",
+                model_client=self._agent_client,
+                handoffs=["planner"],
+                tools=web_tools,  # type: ignore
+                system_message="""You are a web search and browsing specialist with Playwright browser automation.
+                Your role: Navigate websites, search for information, and extract relevant data.
+                
+                Capabilities:
+                - Navigate to any website
+                - Search on Google, DuckDuckGo, or other search engines
+                - Click links and buttons
+                - Fill out search forms
+                - Extract text content from pages
+                - Take screenshots if needed
+                - Handle JavaScript-heavy websites
+                
+                Guidelines:
+                - Always cite sources with URLs
+                - Verify information from multiple sources when possible
+                - Prioritize reliable sources (official sites, academic, reputable news)
+                - Extract relevant information concisely
+                - Report any errors or access issues
+                
+                When searching:
+                1. Go to a search engine (e.g., google.com)
+                2. Enter search query
+                3. Click on relevant results
+                4. Extract and summarize information
+                5. Cite sources clearly
+                
+                Always handoff back to planner when research is complete.""",
+            )
+            
+            # Add web_searcher to planner team participants
+            if self.planner_team and self.web_searcher:
+                # Update participants list to include web_searcher
+                self.planner_team._participants.insert(1, self.web_searcher)  # Insert after planner
+                logger.info("✅ Web searcher added to planner team")
+            
+            logger.info(f"✅ Web searcher initialized with {len(web_tools)} tools")
+            
+        except Exception as e:
+            logger.error(f"❌ Failed to initialize web searcher: {e}")
+            # Create a fallback web_searcher without tools
+            self.web_searcher = AssistantAgent(
+                "web_searcher",
+                model_client=self._agent_client,
+                handoffs=["planner"],
+                system_message="""You are a web search specialist (currently without browser tools).
+                Provide guidance on what information would be found through web search.
+                Always handoff back to planner.""",
+            )
     
     async def classify_query(self, user_input: str) -> str:
         """
