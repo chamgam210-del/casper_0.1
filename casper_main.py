@@ -14,6 +14,7 @@ import asyncio
 import time
 import threading
 import atexit
+from pathlib import Path
 
 # LiveKit core components for voice agent functionality
 from livekit import agents
@@ -29,7 +30,8 @@ from autogen_bridge import get_autogen_manager
 from team_handoff import get_background_processor
 
 # Load environment variables (.env file)
-load_dotenv()
+env_path = Path(__file__).parent / '.env'
+load_dotenv(dotenv_path=env_path)
 
 # Configure detailed logging for debugging agent behavior
 logging.basicConfig(level=logging.INFO)  # Changed from DEBUG to INFO
@@ -301,6 +303,10 @@ async def entrypoint(ctx: agents.JobContext):
     # Create agent instance
     logger.info("Initializing AutoGenBridgeAgent")
     agent_instance = AutoGenBridgeAgent()
+    
+    # Initialize async components (web_searcher, MCP tools, etc.)
+    logger.info("Initializing async components...")
+    await agent_instance.autogen_manager.initialize()
     
     # Start background processing
     await agent_instance.autogen_manager.agent_router.start_background_processing()

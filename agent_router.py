@@ -609,10 +609,13 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
     async def _initialize_web_searcher(self):
         """Initialize web searcher agent with Playwright MCP tools (async)."""
         try:
+            logger.info("🌐 ====== STARTING WEB SEARCHER INITIALIZATION ======")
             logger.info("🌐 Initializing web searcher with Playwright MCP...")
             
             # Get Playwright browser tools
+            logger.info("🌐 Calling get_web_search_tools()...")
             web_tools = await get_web_search_tools()
+            logger.info(f"🌐 Got {len(web_tools) if web_tools else 0} tools from MCP")
             
             if not web_tools:
                 logger.warning("⚠️ No web search tools available - web searcher will be limited")

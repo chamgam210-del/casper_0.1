@@ -35,6 +35,7 @@ class AutoGenManager:
         
         # Initialize agent router
         self.agent_router = get_agent_router()
+        self._initialized = False
         
         # ✨ Multi-user tracking
         self.current_speaker_id = None
@@ -42,6 +43,14 @@ class AutoGenManager:
         self.conversation_participants = set()  # All speakers in this session
         self.pending_speaker_intro = None  # Speaker ID waiting for name introduction
         self.unknown_speaker_count = {}  # Track how many times unknown speaker has spoken
+    
+    async def initialize(self):
+        """Complete async initialization of agent router."""
+        if not self._initialized:
+            logger.info("🔄 Completing async initialization of AutoGen manager...")
+            await self.agent_router.initialize()
+            self._initialized = True
+            logger.info("✅ AutoGen manager fully initialized")
     
     def set_current_speaker(self, speaker_id: str):
         """Update current speaker and notify agent router."""
