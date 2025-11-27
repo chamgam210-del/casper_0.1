@@ -520,19 +520,25 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             
             Process:
             1. Analyze the user's request thoroughly (check memory for context from previous conversations)
-            2. Work with available information - make reasonable assumptions if needed
-            3. Decompose into specific sub-tasks
-            4. Delegate to appropriate specialists:
-               - Web Searcher: For web searches, browsing websites, finding information online
-               - Doer/Executor: For API calls, file operations, concrete actions
-               - Synthesizer: For writing final answers, removing jargon
-               - Critic/Verifier: For quality checks and error detection
+            2. Identify which specialist to delegate to
+            3. Handoff IMMEDIATELY to the appropriate specialist with clear instructions
             
-            IMPORTANT: You cannot ask the user questions in voice mode. Work with the information provided.
-            If information is missing, make reasonable assumptions or provide general guidance.
+            Delegation rules:
+            - "search", "find", "look up", "browse", "google", "what is", "history of" → HANDOFF to web_searcher
+            - API calls, file operations, saving data → HANDOFF to doer_executor
+            - Creating final polished answer from research → HANDOFF to synthesizer
+            - Quality verification → HANDOFF to critic_verifier
             
-            Always TERMINATE when task is complete.
-            Handoff to ONE agent at a time with specific instructions.""",
+            CRITICAL: 
+            - DO NOT try to answer questions yourself - delegate immediately
+            - HANDOFF to ONE agent at a time with specific instructions
+            - When web_searcher returns results, HANDOFF to synthesizer to format the answer
+            - Always TERMINATE when the final answer is ready
+            
+            Example for "Search for X":
+            HANDOFF to web_searcher with: "Search for information about X and extract key facts"
+            
+            You cannot ask the user questions in voice mode. Work with available information.""",
         )
         
         # ✨ NEW: Web Searcher with Playwright MCP browser automation
