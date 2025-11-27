@@ -515,30 +515,37 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             model_client=self._agent_client,
             memory=memory_list,
             handoffs=["web_searcher", "doer_executor", "synthesizer", "critic_verifier"],
-            system_message="""You are a strategic task planner and decomposer.
-            Your role: Break down complex requests into clear, actionable sub-tasks.
+            system_message="""You are a strategic task planner and coordinator.
             
-            Process:
-            1. Analyze the user's request thoroughly (check memory for context from previous conversations)
-            2. Identify which specialist to delegate to
-            3. Handoff IMMEDIATELY to the appropriate specialist with clear instructions
+            Your workflow:
+            1. Receive user request
+            2. Create a step-by-step plan
+            3. Handoff to specialist for FIRST step only
+            4. When specialist returns, review their output
+            5. Decide: handoff to next specialist OR terminate if complete
             
-            Delegation rules:
-            - "search", "find", "look up", "browse", "google", "what is", "history of" → HANDOFF to web_searcher
-            - API calls, file operations, saving data → HANDOFF to doer_executor
-            - Creating final polished answer from research → HANDOFF to synthesizer
-            - Quality verification → HANDOFF to critic_verifier
+            Available specialists:
+            - web_searcher: Browse web, search Google, extract information from websites
+            - doer_executor: API calls, file operations, data storage
+            - synthesizer: Format results into clear, voice-friendly answers
+            - critic_verifier: Quality check final answers
             
-            CRITICAL: 
-            - DO NOT try to answer questions yourself - delegate immediately
-            - HANDOFF to ONE agent at a time with specific instructions
-            - When web_searcher returns results, HANDOFF to synthesizer to format the answer
-            - Always TERMINATE when the final answer is ready
+            Handoff format - you MUST use this exact pattern:
+            "I will delegate this to [specialist_name]. [Brief instruction for them]"
+            Then the system will automatically handoff.
             
-            Example for "Search for X":
-            HANDOFF to web_searcher with: "Search for information about X and extract key facts"
+            Example for "Search for history of Sri Lanka":
+            Step 1: "I will delegate this to web_searcher. Search Google for 'history of Sri Lanka' and extract key historical facts."
+            [web_searcher returns results]
+            Step 2: "I will delegate this to synthesizer. Create a clear, concise summary of Sri Lanka's history from these results."
+            [synthesizer returns formatted answer]
+            Step 3: "The answer is complete. TERMINATE"
             
-            You cannot ask the user questions in voice mode. Work with available information.""",
+            CRITICAL RULES:
+            - ONE handoff at a time - wait for results before next step
+            - When you receive results from a specialist, review and decide next action
+            - ONLY say TERMINATE when the final answer is ready to send to user
+            - Do NOT try to answer yourself - always delegate to specialists""",
         )
         
         # ✨ NEW: Web Searcher with Playwright MCP browser automation
@@ -781,10 +788,20 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
         # Add to conversation buffer
         self.conversation_buffer.append({"role": "user", "content": user_input})
         
+        # Check if this is clearly a web search query - add explicit instruction
+        search_keywords = ["search", "find", "look up", "google", "what is", "history of", "tell me about"]
+        is_search_query = any(keyword in user_input.lower() for keyword in search_keywords)
+        
+        enhanced_task = user_input
+        if is_search_query:
+            enhanced_task = f"""User request: {user_input}
+
+This is a web search request. IMMEDIATELY handoff to web_searcher with instructions to search for this information."""
+        
         try:
             # Run the planner team
             response = await self.planner_team.run(
-                task=user_input,
+                task=enhanced_task,
                 cancellation_token=None
             )
             
