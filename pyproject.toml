@@ -26,6 +26,7 @@ dependencies = [
     "livekit-plugins-openai>=1.2.16",
     "mem0ai>=1.0.0",
     "python-dotenv>=1.2.1",
+    "sentence-transformers>=2.0.0",
 ]
 
 [dependency-groups]
