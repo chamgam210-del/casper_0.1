@@ -656,10 +656,14 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
                 Always handoff back to planner when research is complete.""",
             )
             
-            # Add web_searcher to planner team participants
+            # Recreate planner team with web_searcher included
             if self.planner_team and self.web_searcher:
-                # Update participants list to include web_searcher
-                self.planner_team._participants.insert(1, self.web_searcher)  # Insert after planner
+                text_termination = TextMentionTermination("TERMINATE")
+                self.planner_team = Swarm(
+                    participants=[self.planner, self.web_searcher, self.doer_executor, 
+                                 self.synthesizer, self.critic_verifier],
+                    termination_condition=text_termination
+                )
                 logger.info("✅ Web searcher added to planner team")
             
             logger.info(f"✅ Web searcher initialized with {len(web_tools)} tools")
