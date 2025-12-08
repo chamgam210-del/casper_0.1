@@ -15,6 +15,8 @@ import time
 import threading
 import atexit
 from pathlib import Path
+from datetime import datetime
+from pathlib import Path
 
 # LiveKit core components for voice agent functionality
 from livekit import agents
@@ -33,9 +35,30 @@ from team_handoff import get_background_processor
 env_path = Path(__file__).parent / '.env'
 load_dotenv(dotenv_path=env_path)
 
-# Configure detailed logging for debugging agent behavior
-logging.basicConfig(level=logging.INFO)  # Changed from DEBUG to INFO
+# Configure logging with file handler
+log_dir = Path(__file__).parent / 'logs'
+log_dir.mkdir(exist_ok=True)
+log_file = log_dir / f'casper_{datetime.now().strftime("%Y%m%d_%H%M%S")}.log'
+
+# Set up logging to both console and file
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s %(name)s - %(message)s',
+    handlers=[
+        logging.FileHandler(log_file),
+        logging.StreamHandler()
+    ]
+)
 logger = logging.getLogger(__name__)
+logger.info(f"📝 Logging to: {log_file}")
+
+# Reduce noise from external libraries
+logging.getLogger("livekit.agents").setLevel(logging.ERROR)  # Only show errors
+logging.getLogger("livekit.plugins").setLevel(logging.ERROR)
+logging.getLogger("speechmatics").setLevel(logging.ERROR)
+logging.getLogger("autogen_core").setLevel(logging.ERROR)
+logging.getLogger("autogen_agentchat").setLevel(logging.ERROR)
+logging.getLogger("autogen_ext").setLevel(logging.ERROR)
 
 # =============================================================================
 # Force Exit Timer on Shutdown
@@ -152,19 +175,11 @@ class AutoGenBridgeAgent(Agent):
         Returns:
             AsyncIterable[str]: Stream of response tokens from AutoGen
         """
-        logger.debug("=== llm_node called ===")
-        logger.debug(f"Chat context has {len(chat_ctx.items)} items")
-        
-        # =================================================================
-        # Step 1: Extract the user's latest message from chat context
-        # =================================================================
-        # LiveKit maintains a chat context with all conversation history.
-        # We need to find the most recent user message (from STT) to respond to.
+        # Extract the user's latest message from chat context
         user_text = None
         speaker_id = None
         
         for item in reversed(chat_ctx.items):  # Search backwards for latest message
-            logger.debug(f"Chat item: type={item.type}, role={getattr(item, 'role', None)}")
             if item.type == "message" and item.role == "user":
                 raw_text = item.text_content
                 
@@ -176,31 +191,27 @@ class AutoGenBridgeAgent(Agent):
                 if speaker_match:
                     speaker_id = speaker_match.group(1)  # e.g., "S1", "S2"
                     user_text = speaker_match.group(2)   # The actual message
-                    logger.info(f"🎤 Speaker detected: {speaker_id}")
                     
                     # Update current speaker
                     if speaker_id != self.current_speaker:
                         self.current_speaker = speaker_id
-                        logger.info(f"🎤 Speaker changed: {self.current_speaker}")
                 else:
                     # No speaker tag, use raw text
                     user_text = raw_text
                     speaker_id = None
                 
-                logger.debug(f"Found user text: '{user_text}' from speaker: {speaker_id}")
                 break
 
-        # If no user message found, return empty generator (no response needed)
+        # If no user message found, return empty generator
         if not user_text:
-            logger.warning("No user text found in chat context!")
             async def _empty():
-                if False:  # This ensures the generator is empty
-                    yield ""  # pragma: no cover
+                if False:
+                    yield ""
             return _empty()
 
         # Build speaker context for logging
         speaker_name = f"Speaker {speaker_id}" if speaker_id else "unknown"
-        logger.info(f"Processing user input: '{user_text}' (speaker: {speaker_name})")
+        logger.info(f"💬 {speaker_name}: {user_text[:50]}..." if len(user_text) > 50 else f"💬 {speaker_name}: {user_text}")
 
         # ✨ Notify autogen_manager about current speaker
         if speaker_id is not None:
@@ -235,7 +246,22 @@ class AutoGenBridgeAgent(Agent):
                         logger.info(f"⏭️ Speaker already identified as {current_name}, skipping")
                     break  # Name already identified, skip
         
-        # If we're waiting for a name intro and didn't find a pattern match, check for simple responses
+        # ✨ PRIORITY 1: Check for pending questions FIRST (more important than speaker intro)
+        chess_keywords = ['rating', 'tactics', 'opening', 'endgame', 'beginner', 'intermediate', 'advanced', 'hundred', 'elo']
+        is_chess_response = any(keyword in user_text.lower() for keyword in chess_keywords)
+        
+        if (self.autogen_manager.agent_router.pending_user_questions or 
+            (hasattr(self.autogen_manager.agent_router, '_last_context') and 
+             self.autogen_manager.agent_router._last_context == 'chess' and is_chess_response)):
+            logger.info(f"🗣️ User response to pending question: '{user_text}'")
+            await self.autogen_manager.agent_router.provide_user_response(user_text)
+            
+            # Return acknowledgment
+            async def _ack():
+                yield "Got it, continuing with your request..."
+            return _ack()
+        
+        # PRIORITY 2: If we're waiting for a name intro and didn't find a pattern match, check for simple responses
         if (speaker_id is not None and
             self.autogen_manager.has_pending_intro() and 
             self.autogen_manager.get_pending_speaker() == speaker_id):
@@ -258,21 +284,6 @@ class AutoGenBridgeAgent(Agent):
                 yield "Hello! I noticed you're a new voice. What's your name?"
             
             return _ask_name()
-
-        # Check for pending questions
-        chess_keywords = ['rating', 'tactics', 'opening', 'endgame', 'beginner', 'intermediate', 'advanced', 'hundred', 'elo']
-        is_chess_response = any(keyword in user_text.lower() for keyword in chess_keywords)
-        
-        if (self.autogen_manager.agent_router.pending_user_questions or 
-            (hasattr(self.autogen_manager.agent_router, '_last_context') and 
-             self.autogen_manager.agent_router._last_context == 'chess' and is_chess_response)):
-            logger.info(f"🗣️ User response to pending question: '{user_text}'")
-            await self.autogen_manager.agent_router.submit_user_response(user_text)
-            
-            # Return acknowledgment
-            async def _ack():
-                yield "Got it, thanks for the clarification!"
-            return _ack()
 
         # =================================================================
         # Step 2: Stream response from AutoGen with TTS logging
@@ -384,12 +395,25 @@ async def entrypoint(ctx: agents.JobContext):
         """Callback when planner team needs user input"""
         logger.info(f"🤔 PLANNER TEAM QUESTION: {question}")
         try:
-            await session.say(f"I need some clarification: {question}")
-            logger.info(f"🔊 CASPER TTS OUTPUT: 'I need some clarification: {question}'")
+            # Speak the question directly (planner already formatted it properly)
+            await session.say(question)
+            logger.info(f"🔊 CASPER TTS OUTPUT: '{question}'")
         except Exception as e:
             logger.error(f"Error speaking question: {e}")
     
     agent_instance.autogen_manager.agent_router.set_user_input_callback(handle_user_question)
+    
+    # Set up planner result callback for background planner completion
+    async def handle_planner_result(result: str):
+        """Callback when background planner team completes"""
+        logger.info(f"✅ PLANNER TEAM COMPLETED: {result[:100]}...")
+        try:
+            await session.say(result)
+            logger.info(f"🔊 CASPER TTS OUTPUT: '{result[:100]}...'")
+        except Exception as e:
+            logger.error(f"Error speaking planner result: {e}")
+    
+    agent_instance.autogen_manager.agent_router.set_planner_result_callback(handle_planner_result)
     
     # Send initial greeting
     greeting_message = "Hi! I'm Casper. How can I help?"

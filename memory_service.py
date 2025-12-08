@@ -82,11 +82,7 @@ class MemoryService:
             }
             
             self.memory = Memory.from_config(config_dict=config)
-            logger.info("✅ Mem0 memory system initialized in worker thread with Kuzu graph + Reranker")
-            logger.info(f"   ChromaDB: /home/chamz210/casper_0.3/casper/memory_db/chroma_db")
-            logger.info(f"   Kuzu Graph: /home/chamz210/casper_0.3/casper/memory_db/kuzu_graph.db")
-            logger.info(f"   Reranker: sentence_transformer (cross-encoder/ms-marco-MiniLM-L-6-v2)")
-            logger.info(f"   History DB: /home/chamz210/casper_0.3/casper/memory_db/mem0_history.db")
+            logger.info("✅ Mem0 initialized (ChromaDB + Kuzu graph + Reranker)")
             
         except Exception as e:
             logger.error(f"❌ Failed to initialize Mem0 in worker: {e}")
@@ -106,7 +102,7 @@ class MemoryService:
             daemon=False
         )
         self.worker_thread.start()
-        logger.info("🚀 Memory service worker thread started")
+        logger.info("🚀 Memory worker started")
     
     def stop(self):
         """Stop the background worker thread gracefully."""
@@ -119,8 +115,7 @@ class MemoryService:
         # Check if there are pending tasks
         pending_count = self.memory_queue.qsize()
         if pending_count > 0:
-            logger.info(f"🛑 Stopping memory service... ({pending_count} pending tasks)")
-            logger.info("⏳ Waiting for pending memory writes to complete...")
+            logger.info(f"🛑 Stopping memory service ({pending_count} pending)...")
         else:
             logger.info("🛑 Stopping memory service...")
         
@@ -161,8 +156,6 @@ class MemoryService:
     
     def _worker_loop(self):
         """Main worker loop that processes memory tasks from the queue."""
-        logger.info("🔄 Memory worker thread running")
-        
         # Initialize memory in the worker thread
         self.initialize_memory()
         
@@ -176,7 +169,6 @@ class MemoryService:
                 task = self.memory_queue.get(timeout=1.0)
                 
                 if task is None:  # Shutdown signal
-                    logger.info("🛑 Received shutdown signal")
                     break
                 
                 # Process the memory task (synchronous call)
@@ -190,7 +182,7 @@ class MemoryService:
                 logger.error(f"❌ Error in memory worker loop: {e}", exc_info=True)
                 time.sleep(1.0)  # Brief pause before retrying
         
-        logger.info("Memory worker thread exiting")
+        logger.info("✅ Memory worker exiting")
     
     def _process_task_sync(self, task: Dict[str, Any]):
         """
@@ -210,8 +202,6 @@ class MemoryService:
                 metadata = task.get("metadata", {})
                 enable_graph = task.get("enable_graph", False) or metadata.get("enable_graph", False)
                 
-                logger.info(f"📝 Adding memory for user: {user_id}")
-                
                 # Normalize content for mem0.add
                 # mem0.add may accept either a raw string or list of messages
                 result = None
@@ -226,15 +216,12 @@ class MemoryService:
                         result = self.memory.add(str(messages), user_id=user_id, metadata=metadata)
 
                 duration = time.time() - start_time
-                logger.info(f"✅ Memory added successfully in {duration:.2f}s")
+                
+                graph_indicator = "🕸️" if enable_graph else "📊"
+                logger.info(f"✅ {graph_indicator} Memory saved ({duration:.2f}s)")
 
-                if duration > 3.0:
+                if duration > 5.0:
                     logger.warning(f"⚠️ Slow memory write: {duration:.2f}s")
-
-                # Graph extraction is now handled automatically by Mem0 when graph_store is configured
-                # The enable_graph flag is used for detection but extraction happens automatically
-                if enable_graph:
-                    logger.info(f"🕸️ Graph extraction enabled - Mem0 will automatically extract entities/relations")
                 
             elif task_type == "consolidate":
                 # Periodic consolidation/cleanup task

@@ -9,11 +9,47 @@ from typing import Optional
 # Browser Automation (Playwright) - Using npx since uvx doesn't work well
 # ============================================================================
 
-PLAYWRIGHT_PARAMS = StdioServerParams(
-    command="npx",
-    args=["-y", "@playwright/mcp@latest"],
-    read_timeout_seconds=120,  # Browser operations can be slow
-)
+def get_playwright_params() -> StdioServerParams:
+    """Get Playwright MCP server parameters with environment-based configuration."""
+    headless_env = os.getenv("PLAYWRIGHT_HEADLESS", "true").lower()
+    headless = headless_env == "true"
+    
+    # Build args list
+    # Note: On ARM64 (Raspberry Pi), use chromium channel since chrome isn't supported
+    args = ["-y", "@playwright/mcp@latest"]
+    
+    # Add browser channel for ARM64 compatibility
+    args.extend(["--browser", "chromium"])
+    
+    # Add headless flag - only when true, omit when false (default is headed)
+    if headless:
+        args.append("--headless")
+    # When headless=false, omit the flag to run in headed mode (shows browser window)
+    
+    # Efficiency parameters to reduce token usage from page snapshots
+    args.extend([
+        "--image-responses", "omit",      # Skip images to save tokens
+        "--viewport-size", "800x600",     # Smaller viewport = less content
+        "--timeout-action", "30000",      # 30s action timeout (clicks, fills, etc.) - increased for slow interactive elements
+        "--timeout-navigation", "120000", # 120s navigation timeout (complex sites need time)
+        "--isolated"                      # In-memory profile, no disk persistence
+    ])
+    
+    # Pass full environment including DISPLAY for headed mode
+    # This is crucial for X11/Wayland GUI rendering
+    env = dict(os.environ)  # Copy all environment variables
+    if not headless and "DISPLAY" not in env:
+        env["DISPLAY"] = ":0"  # Fallback display
+    
+    return StdioServerParams(
+        command="npx",
+        args=args,
+        env=env,  # Pass full environment
+        read_timeout_seconds=180,  # 3 minutes for very slow browser operations
+    )
+
+# Default params (for backwards compatibility)
+PLAYWRIGHT_PARAMS = get_playwright_params()
 
 # Note: We tried uvx but it doesn't handle @scoped/packages correctly
 # If you prefer Python tools only, you can install playwright-mcp via pip

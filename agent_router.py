@@ -14,7 +14,7 @@ from datetime import datetime
 # AutoGen components
 from autogen_agentchat.agents import AssistantAgent, UserProxyAgent
 from autogen_agentchat.teams import Swarm
-from autogen_agentchat.conditions import TextMentionTermination
+from autogen_agentchat.conditions import TextMentionTermination, MaxMessageTermination
 from autogen_ext.models.openai import OpenAIChatCompletionClient
 from autogen_core import CancellationToken
 from autogen_core.memory import MemoryContent
@@ -28,8 +28,8 @@ from autogen_ext.memory.mem0 import Mem0Memory
 from memory_service import get_memory_service
 from memory_consolidation import MemoryConsolidator
 
-# MCP tools for web search
-from mcp_tools import get_web_search_tools
+# MCP workbench for web search
+from mcp_tools import create_web_search_workbench
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -39,6 +39,12 @@ logging.getLogger("autogen_core").setLevel(logging.ERROR)
 logging.getLogger("autogen_core.events").setLevel(logging.ERROR)
 logging.getLogger("autogen_agentchat").setLevel(logging.ERROR)
 logging.getLogger("autogen_ext").setLevel(logging.ERROR)
+
+# Reduce Mem0 logging verbosity - set to WARNING only (hide INFO/DEBUG)
+logging.getLogger("mem0").setLevel(logging.WARNING)
+logging.getLogger("mem0.memory.main").setLevel(logging.WARNING)
+logging.getLogger("mem0.memory.kuzu_memory").setLevel(logging.WARNING)
+logging.getLogger("mem0.vector_stores.chroma").setLevel(logging.WARNING)
 
 # =============================================================================
 # Dummy Tool Functions (MCP Placeholders)
@@ -102,14 +108,20 @@ class AgentRouter:
         self.router_model = os.getenv("OPENAI_ROUTER_MODEL", "gpt-4o-mini")
         self.agent_model = os.getenv("OPENAI_AGENT_MODEL", "gpt-4o-mini")
         
-        # Create model clients
-        self._router_client = OpenAIChatCompletionClient(model=self.router_model)
-        self._agent_client = OpenAIChatCompletionClient(model=self.agent_model)
+        # Create model clients with timeout
+        self._router_client = OpenAIChatCompletionClient(
+            model=self.router_model,
+            timeout=30.0  # 30 second timeout for fast router
+        )
+        self._agent_client = OpenAIChatCompletionClient(
+            model=self.agent_model,
+            timeout=120.0  # 2 minute timeout for complex agent tasks with browser automation
+        )
         
         # Initialize agents
         self._setup_router_agent()
         self._setup_direct_answer_agent()
-        self._setup_planner_team()
+        # NOTE: Planner team setup moved to initialize() to include web_searcher
         
         # Initialize Mem0 memory system
         self._setup_memory()
@@ -128,6 +140,10 @@ class AgentRouter:
         self.user_input_callback = None  # Function to call when user input needed
         self._last_context = None  # Track conversation context (e.g., 'chess', 'cooking', etc.)
         self.last_planner_question = None  # Store the last planner message for UserProxyAgent
+        
+        # Background planner task tracking
+        self.active_planner_task = None  # Currently running planner task
+        self.planner_result_callback = None  # Callback when planner completes
         
         # Conversation tracking for memory summarization
         self.conversation_buffer = []  # Buffer to collect conversation messages
@@ -143,44 +159,30 @@ class AgentRouter:
         # Memory consolidator
         self.memory_consolidator = None
         
+        # MCP workbench for browser automation
+        self.web_search_workbench = None
+        
         logger.info(f"Agent Router initialized with router model: {self.router_model}, agent model: {self.agent_model}")
     
     async def initialize(self):
-        """Initialize all components."""
-        # Initialize agents
-        self._setup_router_agent()
-        self._setup_direct_answer_agent()
+        """Initialize all async components - call this after creating router."""
+        # ✨ Initialize web searcher with MCP tools (async) FIRST
+        logger.info("🔧 Initializing web_searcher...")
+        
+        try:
+            await self._initialize_web_searcher()
+        except Exception as e:
+            logger.error(f"ERROR in _initialize_web_searcher: {e}", exc_info=True)
+        
+        logger.info(f"🔧 web_searcher initialized: {hasattr(self, 'web_searcher') and self.web_searcher is not None}")
+        
+        # THEN create planner team with all agents ready
         self._setup_planner_team()
-        
-        # ✨ Initialize web searcher with MCP tools (async)
-        await self._initialize_web_searcher()
-        
-        # Initialize Mem0 memory system
-        self._setup_memory()
-        
-        # Initialize background processor
-        self.background_processor = get_background_processor(self)
-        
-        # Initialize and start memory service
-        self.memory_service = get_memory_service()
-        self.memory_service.start()
-        logger.info("✅ Memory service started in background thread")
-        
-        # User input system for background planner team
-        self.user_input_queue = asyncio.Queue()
-        self.pending_user_questions = {}  # job_id -> question
-        self.user_input_callback = None  # Function to call when user input needed
-        self._last_context = None  # Track conversation context (e.g., 'chess', 'cooking', etc.)
-        self.last_planner_question = None  # Store the last planner message for UserProxyAgent
-        
-        # Conversation tracking for memory summarization
-        self.conversation_buffer = []  # Buffer to collect conversation messages
-        self.last_memory_save = datetime.now()
-        self.memory_save_interval = 15.0  # Save memory every 15 seconds
         
         # Initialize memory consolidator
         self.memory_consolidator = MemoryConsolidator(self.memory_service)
         logger.info("✅ Memory consolidator initialized")
+        logger.info("✅ Agent Router fully initialized")
     
     # =========================================================================
     # Multi-User Management Methods
@@ -416,11 +418,9 @@ Provide a brief summary (2-3 sentences) highlighting the most important informat
                 enable_graph=enable_graph  # ✅ NOW ENABLED
             )
             
-            graph_indicator = "🕸️ (graph)" if enable_graph else "📊 (vector)"
-            logger.info(
-                f"📤 Queued memory write {graph_indicator}: "
-                f"{content[:50]}..."
-            )
+            # Only log if graph is enabled (more interesting)
+            if enable_graph:
+                logger.info(f"📤 Queued memory 🕸️: {content[:50]}...")
 
     def _should_use_graph(self, content: str) -> bool:
         """Determine if content should use graph storage."""
@@ -509,47 +509,29 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
         # Prepare memory list - only add if memory was initialized successfully
         memory_list = [self.memory] if hasattr(self, 'memory') and self.memory else []
         
-        # Planner - Decomposes tasks into sub-tasks
+        # Planner - Coordinates tasks iteratively by delegating one step at a time
         self.planner = AssistantAgent(
             "planner",
             model_client=self._agent_client,
             memory=memory_list,
-            handoffs=["web_searcher", "doer_executor", "synthesizer", "critic_verifier"],
-            system_message="""You are a strategic task planner and coordinator.
-            
-            Your workflow:
-            1. Receive user request
-            2. Create a step-by-step plan
-            3. Handoff to specialist for FIRST step only
-            4. When specialist returns, review their output
-            5. Decide: handoff to next specialist OR terminate if complete
-            
-            Available specialists:
-            - web_searcher: Browse web, search Google, extract information from websites
-            - doer_executor: API calls, file operations, data storage
-            - synthesizer: Format results into clear, voice-friendly answers
-            - critic_verifier: Quality check final answers
-            
-            Handoff format - you MUST use this exact pattern:
-            "I will delegate this to [specialist_name]. [Brief instruction for them]"
-            Then the system will automatically handoff.
-            
-            Example for "Search for history of Sri Lanka":
-            Step 1: "I will delegate this to web_searcher. Search Google for 'history of Sri Lanka' and extract key historical facts."
-            [web_searcher returns results]
-            Step 2: "I will delegate this to synthesizer. Create a clear, concise summary of Sri Lanka's history from these results."
-            [synthesizer returns formatted answer]
-            Step 3: "The answer is complete. TERMINATE"
-            
-            CRITICAL RULES:
-            - ONE handoff at a time - wait for results before next step
-            - When you receive results from a specialist, review and decide next action
-            - ONLY say TERMINATE when the final answer is ready to send to user
-            - Do NOT try to answer yourself - always delegate to specialists""",
+            handoffs=["web_searcher", "doer_executor", "synthesizer", "critic_verifier", "user_proxy"],
+            system_message="""You are a task coordinator for a voice assistant. You delegate to specialized agents who can work autonomously.
+
+🎯 YOUR ROLE: High-Level Coordinator
+
+📋 YOUR WORKFLOW:
+
+-come up with the next step to solve the user's request
+- delegate that step to the appropriate agent (web_searcher, doer_executor, synthesizer, critic_verifier, user_proxy)
+- wait for the agent to complete and return results and repeat until the task is done
+
+
+
+""",
         )
         
-        # ✨ NEW: Web Searcher with Playwright MCP browser automation
-        self.web_searcher = None  # Will be initialized async in initialize()
+        # NOTE: web_searcher should be initialized BEFORE this function is called (in initialize())
+        # It will be created by _initialize_web_searcher() with MCP workbench
         
         # Update other agents similarly - remove user_proxy from handoffs
         self.doer_executor = AssistantAgent(
@@ -568,21 +550,32 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             model_client=self._agent_client,
             handoffs=["planner"],
             system_message="""You are a communication synthesizer and simplifier.
-            Your role: Create final, clear, jargon-free answers from complex research.
+            Your role: Create final, clear, conversational answers for a VOICE assistant.
             
             Guidelines:
             - Convert technical information into simple, understandable language
-            - Remove unnecessary jargon and complexity
+            - Remove ALL jargon, technical terms, and internal system messages
             - Structure information logically and clearly
             - Keep responses concise but comprehensive
-            - Create natural, conversational responses suitable for voice
+            - Create natural, conversational responses suitable for VOICE OUTPUT
+            
+            🚨 CRITICAL - Voice Assistant Rules:
+            - NEVER include the word "TERMINATE" in your response
+            - NEVER include technical error codes or stack traces
+            - NEVER include internal system messages like "transferred to..." or "handoff detected"
+            - Speak as if you ARE Casper talking directly to the user
             
             When creating final answers:
-            - Provide actionable, specific advice
-            - Use clear structure with numbered steps or bullet points
-            - End with "TERMINATE" when the final answer is complete
+            - For SUCCESS: Provide clear confirmation with key details
+              Example: "I've booked 2 tickets for Zootopia at Landmark Cinemas Whitby for tomorrow at 7:30 PM. Your confirmation number is ABC123."
             
-            Always handoff back to planner when synthesis is complete.""",
+            - For ERRORS: Explain what went wrong in simple terms and offer alternatives
+              Example: "I wasn't able to book that showtime because it has already passed. However, there are showings available at 6:30 PM and 7:45 PM tomorrow. Which would you prefer?"
+            
+            - For MISSING INFO: Ask clearly for what you need
+              Example: "I found showtimes for Zootopia at Landmark Cinemas. I can book tickets for 6:30 PM, 7:45 PM, or 9:15 PM tomorrow. How many tickets would you like, and which time works best?"
+            
+            Always handoff back to planner after creating your response.""",
         )
         
         self.critic_verifier = AssistantAgent(
@@ -601,89 +594,86 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
         )
         
         # User Proxy Agent for human-in-the-loop interactions
-        # Note: In voice mode, this should rarely be used since we can't pause for typed input
+        # This agent allows planner to ask user questions during execution
         self.user_proxy = UserProxyAgent(
             "user_proxy",
-            description="""Human user - ONLY use if absolutely critical information is missing and task cannot proceed.
-            In most cases, work with available information instead of asking for more input.
-            This is a voice interface, so requesting input causes delays.""",
+            description="""Human user - Use when you need user input, decisions, or clarifications.
+            Always specify exactly what information you need when handing off to this agent.""",
             input_func=self._user_input_handler
         )
         
         # Create team WITHOUT UserProxyAgent to avoid input requests in voice mode
         text_termination = TextMentionTermination("TERMINATE")
-        # Note: web_searcher will be added after async initialization
+        max_turns_termination = MaxMessageTermination(max_messages=25)  # Lower limit - browser tools create many messages
+        combined_termination = text_termination | max_turns_termination
+        
+        # Build participants list - include web_searcher if it exists (initialized before this)
+        participants = [self.planner, self.doer_executor, 
+                       self.synthesizer, self.critic_verifier, self.user_proxy]
+        
+        if hasattr(self, 'web_searcher') and self.web_searcher:
+            participants.insert(1, self.web_searcher)  # Add after planner
+            logger.info("✅ web_searcher included in planner team")
+        else:
+            logger.warning("⚠️ web_searcher not found - team will not include it")
+        
+        logger.info(f"🔧 Planner team participants: {[p.name for p in participants]}")
+        
         self.planner_team = Swarm(
-            participants=[self.planner, self.doer_executor, 
-                         self.synthesizer, self.critic_verifier],
-            termination_condition=text_termination
+            participants=participants,
+            termination_condition=combined_termination
         )
+        
+        logger.info(f"✅ Planner team created with {len(participants)} participants")
     
     async def _initialize_web_searcher(self):
-        """Initialize web searcher agent with Playwright MCP tools (async)."""
+        """Initialize web searcher agent with Playwright MCP workbench (async)."""
         try:
-            logger.info("🌐 ====== STARTING WEB SEARCHER INITIALIZATION ======")
-            logger.info("🌐 Initializing web searcher with Playwright MCP...")
+            logger.info("🌐 Initializing web searcher with Playwright MCP workbench...")
             
-            # Get Playwright browser tools
-            logger.info("🌐 Calling get_web_search_tools()...")
-            web_tools = await get_web_search_tools()
-            logger.info(f"🌐 Got {len(web_tools) if web_tools else 0} tools from MCP")
+            # Create the MCP workbench for browser automation
+            logger.info("🌐 Creating browser workbench...")
+            self.web_search_workbench = await create_web_search_workbench()
             
-            if not web_tools:
-                logger.warning("⚠️ No web search tools available - web searcher will be limited")
-                web_tools = []
+            # Start the workbench session
+            logger.info("🌐 Starting workbench session...")
+            await self.web_search_workbench.start()
             
-            # Create web searcher agent with browser automation tools
+            # List available tools
+            tools = await self.web_search_workbench.list_tools()
+            logger.info(f"🌐 Workbench started with {len(tools)} tools")
+            
+            if not tools:
+                logger.warning("⚠️ No tools available from workbench - web searcher will be limited")
+            else:
+                # Log all available tool names
+                tool_names = [t.get('name', str(t)) for t in tools]
+                logger.info(f"🔧 Available Playwright tools: {', '.join(tool_names[:10])}")
+                if len(tool_names) > 10:
+                    logger.info(f"🔧 ... and {len(tool_names) - 10} more tools")
+        
+            # ✨ Create web searcher with BOTH planner AND user_proxy handoffs
             self.web_searcher = AssistantAgent(
                 "web_searcher",
                 model_client=self._agent_client,
-                handoffs=["planner"],
-                tools=web_tools,  # type: ignore
-                system_message="""You are a web search and browsing specialist with Playwright browser automation.
-                Your role: Navigate websites, search for information, and extract relevant data.
-                
-                Capabilities:
-                - Navigate to any website
-                - Search on Google, DuckDuckGo, or other search engines
-                - Click links and buttons
-                - Fill out search forms
-                - Extract text content from pages
-                - Take screenshots if needed
-                - Handle JavaScript-heavy websites
-                
+                handoffs=["planner", "user_proxy"],
+                workbench=self.web_search_workbench,
+                system_message="""You are a web browser operator. Performing web actions to complelete planner agents request..
+
                 Guidelines:
-                - Always cite sources with URLs
-                - Verify information from multiple sources when possible
-                - Prioritize reliable sources (official sites, academic, reputable news)
-                - Extract relevant information concisely
-                - Report any errors or access issues
+                - Use  tools to navigate the web.
+                -at each
+                - For any decisions needed (e.g., selecting options), handoff to user_proxy 
+                - Always handoff back to planner after completing tasks or gathering information.
                 
-                When searching:
-                1. Go to a search engine (e.g., google.com)
-                2. Enter search query
-                3. Click on relevant results
-                4. Extract and summarize information
-                5. Cite sources clearly
-                
-                Always handoff back to planner when research is complete.""",
+""",
             )
             
-            # Recreate planner team with web_searcher included
-            if self.planner_team and self.web_searcher:
-                text_termination = TextMentionTermination("TERMINATE")
-                self.planner_team = Swarm(
-                    participants=[self.planner, self.web_searcher, self.doer_executor, 
-                                 self.synthesizer, self.critic_verifier],
-                    termination_condition=text_termination
-                )
-                logger.info("✅ Web searcher added to planner team")
-            
-            logger.info(f"✅ Web searcher initialized with {len(web_tools)} tools")
+            logger.info(f"✅ Web searcher initialized with autonomous decision-making")
             
         except Exception as e:
-            logger.error(f"❌ Failed to initialize web searcher: {e}")
-            # Create a fallback web_searcher without tools
+            logger.error(f"❌ Failed to initialize web searcher: {e}", exc_info=True)
+            # Create a fallback web_searcher without workbench
             self.web_searcher = AssistantAgent(
                 "web_searcher",
                 model_client=self._agent_client,
@@ -698,8 +688,6 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
         Classify the user query using the router agent.
         Returns: "DIRECT" or "PLANNER"
         """
-        logger.info(f"Classifying query: '{user_input}'")
-        
         try:
             response = await self.router.run(
                 task=user_input,
@@ -710,8 +698,10 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             classification = response.messages[-1].content.strip().upper()
             
             if "DIRECT" in classification:
+                logger.info(f"→ DIRECT")
                 return "DIRECT"
             elif "PLANNER" in classification:
+                logger.info(f"→ PLANNER")
                 return "PLANNER"
             else:
                 logger.warning(f"Unclear classification: {classification}, defaulting to DIRECT")
@@ -732,8 +722,6 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
         user_id = speaker_id or self.current_speaker_id or "casper_user"
         user_name = speaker_name or self.current_speaker_name or "User"
         
-        logger.info(f"Processing direct query from {user_name} (ID: {user_id}): '{user_input}'")
-        
         # Add to conversation buffer for memory
         self.conversation_buffer.append({"role": "user", "content": user_input})
         
@@ -751,8 +739,7 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
         if relevant_memories:
             context = f"Context from {user_name}'s memories:\n" + "\n".join([f"- {mem}" for mem in relevant_memories])
             context += related_context
-            logger.info(f"🧠 Retrieved {len(relevant_memories)} relevant memories for {user_name}")
-            logger.debug(f"Memory context: {context}")
+            logger.info(f"🧠 Using {len(relevant_memories)} memories")
         
         # Create enhanced prompt with context
         enhanced_input = user_input
@@ -782,8 +769,16 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             yield f"I encountered an error: {str(e)}"
     
     async def handle_planner_query(self, user_input: str) -> AsyncIterable[str]:
-        """Handle complex queries with the planner team."""
-        logger.info(f"Processing planner query: '{user_input}'")
+        """Handle complex queries with the planner team - runs in background."""
+        # Acknowledge the request immediately
+        yield "I'll work on that for you."
+        
+        # Start planner team in background
+        asyncio.create_task(self._run_planner_in_background(user_input))
+    
+    async def _run_planner_in_background(self, user_input: str):
+        """Run the planner team in background without blocking user interaction."""
+        logger.info(f"� Background task: {user_input[:60]}..." if len(user_input) > 60 else f"🚀 Background task: {user_input}")
         
         # Add to conversation buffer
         self.conversation_buffer.append({"role": "user", "content": user_input})
@@ -799,27 +794,250 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
 This is a web search request. IMMEDIATELY handoff to web_searcher with instructions to search for this information."""
         
         try:
-            # Run the planner team
-            response = await self.planner_team.run(
-                task=enhanced_task,
-                cancellation_token=None
-            )
+            logger.info("� Starting planner team...")
             
-            # Extract final answer from the team
-            answer = response.messages[-1].content
-            logger.info(f"🤖 AGENT [PLANNER_TEAM]: {answer}")
+            # Run the planner team with streaming to see real-time progress
+            message_count = 0
+            final_answer = None
+            last_readable_message = None  # Track last non-handoff message for user_proxy context
+            start_time = asyncio.get_event_loop().time()
+            timeout_seconds = 300.0  # 5 minutes for complex multi-step browser workflows
             
-            # Add to conversation buffer
-            self.conversation_buffer.append({"role": "assistant", "content": answer})
+            try:
+                # Stream the team execution with manual timeout checking
+                async for message in self.planner_team.run_stream(task=enhanced_task):
+                    # Check timeout
+                    elapsed = asyncio.get_event_loop().time() - start_time
+                    if elapsed > timeout_seconds:
+                        logger.error(f"⏱️ Task timed out after {timeout_seconds}s")
+                        if self.planner_result_callback:
+                            await self.planner_result_callback("I'm sorry, that's taking too long. Please try again.")
+                        return
+                    
+                    message_count += 1
+                    source = getattr(message, 'source', 'unknown').upper()
+                    
+                    # Debug: log message type and content type
+                    logger.debug(f"Message type: {type(message).__name__}, content type: {type(message.content).__name__}")
+                    
+                    # Skip ToolCallSummaryMessage and ToolCallExecutionEvent - they're verbose/redundant
+                    message_type = type(message).__name__
+                    if message_type in ['ToolCallSummaryMessage', 'ToolCallExecutionEvent']:
+                        continue
+                    
+                    # Show ALL message types like AutoGen documentation
+                    logger.info(f"---------- {source.lower()} ----------")
+                    
+                    # Track if this is a planner thought (for full display)
+                    is_planner_thought = (source.lower() == "planner" and message_type == "ThoughtEvent")
+                    
+                    content_logged = False  # Track if we logged any content
+                    
+                    if isinstance(message.content, list):
+                        # MemoryContent - show each item but skip memory metadata
+                        for item in message.content:
+                            # Skip memory objects entirely - they have mime_type, metadata, score attributes
+                            if hasattr(item, 'mime_type') or hasattr(item, 'metadata') or hasattr(item, 'score'):
+                                continue  # Skip memory retrieval results
+                                
+                            if isinstance(item, dict):
+                                # Skip dict-based memory results too
+                                if 'mime_type' in item or 'metadata' in item or 'score' in item:
+                                    continue
+                                    
+                                if 'content' in item:
+                                    content = item['content']
+                                    # Skip verbose Playwright accessibility tree output and tool results
+                                    if "Page state" in content or "### New page state" in content or "### Ran Playwright code" in content:
+                                        continue
+                                    elif "### Page state" in content or "Page Snapshot:" in content:
+                                        # Alternative Playwright markers
+                                        continue
+                                    elif len(content) > 500 and (
+                                        "- link" in content or 
+                                        "- generic" in content or 
+                                        "- heading" in content or
+                                        "[ref=" in content
+                                    ):
+                                        # This is likely a large accessibility tree
+                                        continue
+                                    else:
+                                        logger.info(content)
+                                        content_logged = True
+                            elif not isinstance(item, str) or 'mime_type' not in str(item):
+                                # Show other types (FunctionCall objects, etc.) but NOT memory strings
+                                logger.info(str(item))
+                                content_logged = True
+                                
+                                # Extract question from transfer_to_user_proxy FunctionCall
+                                if hasattr(item, 'name') and item.name == 'transfer_to_user_proxy':
+                                    if hasattr(item, 'arguments') and item.arguments:
+                                        # Arguments contain the question
+                                        import json
+                                        try:
+                                            # Arguments might be a string or already parsed
+                                            args = item.arguments if isinstance(item.arguments, str) else json.dumps(item.arguments)
+                                            # Remove quotes and whitespace
+                                            question = args.strip('"\'').strip()
+                                            
+                                            # Check if question is empty or just whitespace/braces
+                                            if not question or question in ['{', '}', '{}', '{\n  \t}']:
+                                                logger.warning("⚠️ transfer_to_user_proxy called with EMPTY arguments - planner should include the question!")
+                                            elif '?' in question and len(question) > 5:
+                                                self.last_planner_question = question
+                                                logger.debug(f"📝 Captured question: {question}")
+                                        except Exception as e:
+                                            logger.error(f"Failed to extract question from arguments: {e}")
+                        
+                        # If all items were filtered, note it
+                        if not content_logged:
+                            logger.debug(f"(All content filtered - likely memory retrieval)")
+                    else:
+                        # Simple string content
+                        # Filter out Playwright page dumps entirely (any size with web element markers)
+                        if "[ref=" in message.content or "- link" in message.content or "- generic" in message.content:
+                            # This is Playwright page state - hide it completely
+                            continue
+                        elif len(message.content) > 500:
+                            # For planner messages (TextMessage or ThoughtEvent), show full content - this is their plan/reasoning
+                            if source.lower() == "planner" and message_type in ["TextMessage", "ThoughtEvent"]:
+                                # Show full planner reasoning - this is their plan/thought process
+                                content = message.content
+                                
+                                # Add visual indicator if this looks like a plan update
+                                if any(keyword in content.upper() for keyword in ['UPDATED PLAN', 'AGENT REPORT', 'NEW PLAN', 'REVISED PLAN']):
+                                    logger.info("🔄 PLAN UPDATE:")
+                                elif message_type == "ThoughtEvent":
+                                    logger.info("💭 PLANNER THINKING:")
+                                
+                                logger.info(content)
+                                content_logged = True
+                                
+                                # Try to extract question from planner content (in case transfer_to_user_proxy has empty args)
+                                import re
+                                
+                                # Pattern 1: Look for explicit questions with quotes
+                                question_patterns = [
+                                    r"I'll ask[:\s]+[\"']([^\"']+\?[^\"']*)[\"']",
+                                    r"I will ask[:\s]+[\"']([^\"']+\?[^\"']*)[\"']",
+                                    r"transfer_to_user_proxy\([\"']([^\"']+)[\"']\)",
+                                ]
+                                for pattern in question_patterns:
+                                    match = re.search(pattern, content, re.IGNORECASE)
+                                    if match:
+                                        potential_question = match.group(1).strip()
+                                        if '?' in potential_question and len(potential_question) > 10:
+                                            self.last_planner_question = potential_question
+                                            logger.debug(f"📝 Extracted question from plan: {potential_question}")
+                                            break
+                                
+                                # Pattern 2: Look for "Ask the user..." with available options in the text
+                                if not self.last_planner_question or "Handoff" in self.last_planner_question:
+                                    ask_match = re.search(r"Ask the user (which|what|for).*?(from|including|options)[:\s]*\n?((?:- .*\n?)+)", content, re.IGNORECASE | re.MULTILINE)
+                                    if ask_match:
+                                        subject = ask_match.group(0).split('\\n')[0]  # First line
+                                        options_text = ask_match.group(3)  # The bullet list
+                                        # Extract the options
+                                        options = re.findall(r'- ([^\n]+)', options_text)
+                                        if options:
+                                            # Build the question
+                                            if 'showtime' in subject.lower():
+                                                question = f"Which showtime would you prefer? Available times: {', '.join(options[:5])}"
+                                                if len(options) > 5:
+                                                    question += f", and {len(options)-5} more"
+                                            elif 'movie' in subject.lower():
+                                                question = f"Which movie would you like to see? Available: {', '.join(options)}"
+                                            elif 'location' in subject.lower():
+                                                question = f"Which location would you prefer? Available: {', '.join(options)}"
+                                            else:
+                                                question = f"Please choose from: {', '.join(options)}"
+                                            self.last_planner_question = question
+                                            logger.debug(f"📝 Built question from options: {question}")
+                            else:
+                                # For other long messages, show preview
+                                preview = message.content[:200].replace('\n', ' ').strip()
+                                logger.info(f"{preview}... ({len(message.content)} chars total)")
+                                content_logged = True
+                        else:
+                            logger.info(message.content)
+                            content_logged = True
+                    
+                    # Track context for user_proxy questions (internal use)
+                    is_handoff = isinstance(message.content, str) and ("delegate" in message.content.lower() or "transfer" in message.content.lower())
+                    is_error = isinstance(message.content, str) and "Error:" in message.content
+                    is_user_message = source == "USER"
+                    
+                    # Store agent questions (not user messages, errors, or handoffs)
+                    if not is_handoff and not is_error and not is_user_message:
+                        if isinstance(message.content, str) and "?" in message.content and len(message.content) > 10:
+                            self.last_planner_question = message.content
+                        elif isinstance(message.content, list):
+                            # Check list items for questions
+                            for item in message.content:
+                                if isinstance(item, dict) and 'content' in item:
+                                    text = item['content']
+                                    if isinstance(text, str) and "?" in text and len(text) > 10:
+                                        self.last_planner_question = text
+                    
+                    # Track if this message is a final result (not a handoff or error)
+                    if not is_handoff and not is_error:
+                        last_readable_message = message
+            
+            except asyncio.TimeoutError:
+                logger.error(f"⏱️ Task timed out after {timeout_seconds}s")
+                if self.planner_result_callback:
+                    await self.planner_result_callback("I'm sorry, that's taking too long. Please try again.")
+                return
+            
+            # Use the final answer from streaming
+            if final_answer is None:
+                final_answer = "I couldn't complete that request."
+            
+            # Handle list content (from memory)
+            if isinstance(final_answer, list):
+                answer = str(final_answer)
+            else:
+                answer = final_answer
+            
+            # Clean up the answer for voice output - remove TERMINATE and other internal commands
+            answer_clean = answer.replace("TERMINATE", "").strip()
+            
+            # Remove common internal phrases that slip through
+            internal_phrases = [
+                "Transferred to planner",
+                "Transferred to web_searcher",
+                "Transferred to synthesizer",
+                "adopting the role of",
+                "Quality approved",
+                "The answer is ready for delivery",
+            ]
+            for phrase in internal_phrases:
+                answer_clean = answer_clean.replace(phrase, "")
+            
+            # Filter out error messages from final answer
+            if any(err in answer_clean for err in ["Error: Expecting value:", "JSONDecodeError", "line 1 column 1"]):
+                logger.error(f"⚠️ Filtering out error message from final answer: {answer_clean}")
+                answer_clean = "I encountered a technical issue. Let me try that again."
+            
+            # Clean up extra whitespace
+            answer_clean = " ".join(answer_clean.split())
+            
+            logger.info(f"📤 Result: {answer_clean[:100]}..." if len(answer_clean) > 100 else f"📤 Result: {answer_clean}")
+            
+            # Add to conversation buffer (use cleaned version)
+            self.conversation_buffer.append({"role": "assistant", "content": answer_clean})
             
             # Save memory if needed
             await self._save_memory_if_needed()
             
-            yield answer
+            # Call the result callback to speak the answer
+            if self.planner_result_callback:
+                await self.planner_result_callback(answer_clean)
             
         except Exception as e:
             logger.error(f"Error in planner team: {e}")
-            yield f"I encountered an error processing your request: {str(e)}"
+            if self.planner_result_callback:
+                await self.planner_result_callback(f"I encountered an error processing your request: {str(e)}")
     
     async def process_user_input(
         self,
@@ -839,19 +1057,28 @@ This is a web search request. IMMEDIATELY handoff to web_searcher with instructi
         user_id = speaker_id or self.current_speaker_id or "casper_user"
         user_name = speaker_name or self.current_speaker_name or "User"
         
-        logger.info(f"Processing input from {user_name} (ID: {user_id}): '{user_input}'")
+        # Filter out incomplete utterances and filler words
+        user_input_stripped = user_input.strip()
+        filler_words = ['uh', 'um', 'er', 'ah', 'the', 'and', 'to', 'a', 'of', 'in', 'on']
+        
+        # Skip if it's just a single filler word or very short incomplete phrase
+        if len(user_input_stripped) < 4 or user_input_stripped.lower() in filler_words:
+            logger.debug(f"⏭️ Skipping incomplete utterance: '{user_input_stripped}'")
+            return  # Don't process single-word fillers
+        
+        # Also skip if it's just a single word followed by punctuation
+        if len(user_input_stripped.split()) == 1 and user_input_stripped.rstrip('.!?').lower() in filler_words:
+            logger.debug(f"⏭️ Skipping filler word: '{user_input_stripped}'")
+            return
         
         # Classify the query
         classification = await self.classify_query(user_input)
-        logger.info(f"Query classified as: {classification}")
         
         # Route to appropriate handler
         if classification == "DIRECT":
-            logger.info("Routing to direct answer agent")
             async for token in self.handle_direct_query(user_input, user_id, user_name):
                 yield token
         else:  # PLANNER
-            logger.info("Routing to planner team")
             async for token in self.handle_planner_query(user_input):
                 yield token
     
@@ -967,8 +1194,6 @@ This is a web search request. IMMEDIATELY handoff to web_searcher with instructi
             "agent_response": agent_response  # Store agent response in metadata, not in graph extraction
         }
         
-        logger.info(f"📤 Queuing memory for {user_name} (ID: {user_id}, graph: {enable_graph})")
-        
         # Queue memory write (non-blocking)
         self.memory_service.queue_memory_write(
             messages=messages,
@@ -977,11 +1202,23 @@ This is a web search request. IMMEDIATELY handoff to web_searcher with instructi
             enable_graph=enable_graph
         )
     
-    def cleanup(self):
+    async def cleanup(self):
         """Cleanup resources when shutting down."""
         if self.memory_service:
             logger.info("Stopping memory service...")
             self.memory_service.stop()
+        
+        # Cleanup MCP workbench
+        if self.web_search_workbench:
+            logger.info("Stopping web search workbench...")
+            try:
+                await self.web_search_workbench.stop()
+                logger.info("✅ Web search workbench stopped")
+            except Exception as e:
+                logger.error(f"❌ Error stopping workbench: {e}")
+                logger.info("✅ Web search workbench stopped")
+            except Exception as e:
+                logger.error(f"❌ Error stopping workbench: {e}")
     
     async def start_background_processing(self):
         """Start background processing tasks (placeholder for compatibility)."""
@@ -993,17 +1230,81 @@ This is a web search request. IMMEDIATELY handoff to web_searcher with instructi
         self.user_input_callback = callback
         logger.info("✅ User input callback registered")
     
+    def set_planner_result_callback(self, callback):
+        """Set callback function for when planner completes in background."""
+        self.planner_result_callback = callback
+        logger.info("✅ Planner result callback registered")
+    
+    async def provide_user_response(self, response: str):
+        """
+        Provide user's response to a pending question.
+        This is called from the voice pipeline when user speaks after being asked a question.
+        
+        Args:
+            response: User's spoken response
+        """
+        logger.info(f"📥 User response received: {response}")
+        await self.user_input_queue.put(response)
+    
     async def _user_input_handler(self, prompt: str, cancellation_token: CancellationToken = None) -> str:
         """
         Handle user input requests from the planner team.
-        In voice mode, we can't wait for typed input, so we instruct the planner
-        to continue with available information or make reasonable assumptions.
-        """
-        logger.info(f"🤔 USER INPUT REQUESTED: {prompt}")
+        This blocks execution until user responds via voice.
         
-        # In voice mode, we can't pause and wait for typed input
-        # Return a response that tells the planner to proceed with available information
-        return f"I don't have additional information right now. Please provide your best answer based on what we've discussed, or let me know what specific information you need and I can ask the user in my next response."
+        Args:
+            prompt: The question/request from the agent (often generic like "Handoff received")
+            cancellation_token: Token for cancellation support
+            
+        Returns:
+            User's response as a string
+        """
+        # Use the last planner message as context instead of generic prompt
+        # This gives us the actual question (e.g., "Which showtime works for you?")
+        actual_question = self.last_planner_question if self.last_planner_question else prompt
+        
+        logger.info(f"❓ Asking user: {actual_question[:100]}..." if len(actual_question) > 100 else f"❓ Asking user: {actual_question}")
+        
+        # If we have a callback registered (from voice pipeline), use it
+        if self.user_input_callback:
+            # Generate a unique question ID
+            import time
+            question_id = int(time.time() * 1000)
+            
+            # Store the ACTUAL question in pending queue (not the generic prompt)
+            self.pending_user_questions[question_id] = actual_question
+            
+            # Call the callback to speak the ACTUAL question to the user
+            try:
+                await self.user_input_callback(actual_question, question_id)
+            except Exception as e:
+                logger.error(f"Error calling user input callback: {e}")
+            
+            # Wait for user response via the queue
+            try:
+                # Wait for user input with timeout
+                response = await asyncio.wait_for(
+                    self.user_input_queue.get(),
+                    timeout=60.0  # 60 second timeout for user response
+                )
+                logger.info(f"✅ User answered")
+                
+                # Clean up pending question
+                if question_id in self.pending_user_questions:
+                    del self.pending_user_questions[question_id]
+                
+                return response
+                
+            except asyncio.TimeoutError:
+                logger.error(f"⏱️ User input timeout for question {question_id}")
+                # Clean up pending question
+                if question_id in self.pending_user_questions:
+                    del self.pending_user_questions[question_id]
+                return "No response received. Please proceed with available information."
+        
+        else:
+            # No callback registered - fallback behavior
+            logger.warning("⚠️ No user input callback registered - cannot ask user")
+            return f"Unable to get user input. Please proceed with available information or make a reasonable assumption."
 
 
 # =============================================================================
