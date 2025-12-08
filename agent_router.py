@@ -13,11 +13,13 @@ from datetime import datetime
 
 # AutoGen components
 from autogen_agentchat.agents import AssistantAgent, UserProxyAgent
-from autogen_agentchat.teams import Swarm
+from autogen_agentchat.teams import SelectorGroupChat
 from autogen_agentchat.conditions import TextMentionTermination, MaxMessageTermination
 from autogen_ext.models.openai import OpenAIChatCompletionClient
 from autogen_core import CancellationToken
 from autogen_core.memory import MemoryContent
+from autogen_agentchat.messages import BaseAgentEvent, BaseChatMessage
+from typing import Sequence
 from team_handoff import get_background_processor, JobStatus
 
 # Mem0 for persistent memory
@@ -503,94 +505,127 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             You are great at: greetings, simple questions, casual chat, basic information."""
         )
     
+    def _custom_selector(self, messages: Sequence[BaseAgentEvent | BaseChatMessage]) -> str | None:
+        """
+        Custom selector function for better control over agent selection.
+        
+        Returns:
+            Agent name to select next, or None to use default model-based selection.
+        """
+        if not messages:
+            return None
+        
+        last_message = messages[-1]
+        last_speaker = getattr(last_message, 'source', None)
+        message_type = type(last_message).__name__
+        
+        # After specialized agents complete their work, return to planner for coordination
+        # (unless planner just spoke)
+        specialized_agents = ['web_searcher', 'doer_executor', 'user_proxy']
+        if last_speaker in specialized_agents:
+            logger.debug(f"🎯 Selector: {last_speaker} completed, selecting planner for coordination")
+            return "planner"
+        
+        # If web_searcher made multiple tool calls, let it continue to finish
+        if last_speaker == 'web_searcher' and message_type == 'ToolCallSummaryMessage':
+            # Check if there's another tool call coming
+            # Actually, let planner decide next step instead
+            return "planner"
+        
+        # For all other cases, use model-based selection
+        return None
+    
     def _setup_planner_team(self):
         """Set up the specialized planner team with new expert agents."""
         
         # Prepare memory list - only add if memory was initialized successfully
         memory_list = [self.memory] if hasattr(self, 'memory') and self.memory else []
         
-        # Planner - Coordinates tasks iteratively by delegating one step at a time
+        # Planner - Coordinates tasks iteratively by breaking down complex requests
         self.planner = AssistantAgent(
             "planner",
+            description="Strategic coordinator that breaks down complex tasks into manageable subtasks. First agent to engage on new tasks.",
             model_client=self._agent_client,
             memory=memory_list,
-            handoffs=["web_searcher", "doer_executor", "synthesizer", "critic_verifier", "user_proxy"],
-            system_message="""You are a task coordinator for a voice assistant. You delegate to specialized agents who can work autonomously.
+            system_message="""You are a task planning agent for a voice assistant.
 
-🎯 YOUR ROLE: High-Level Coordinator
+Your job is to break down complex tasks into smaller, manageable subtasks.
+Your team members are:
+    web_searcher: Searches web and performs browser automation
+    doer_executor: Performs API calls and file operations
+    synthesizer: Creates final conversational responses
+    critic_verifier: Performs quality checks
+    user_proxy: Gets user input when needed
 
-📋 YOUR WORKFLOW:
+You only plan and delegate tasks - you do not execute them yourself.
 
--come up with the next step to solve the user's request
-- delegate that step to the appropriate agent (web_searcher, doer_executor, synthesizer, critic_verifier, user_proxy)
-- wait for the agent to complete and return results and repeat until the task is done
+When assigning tasks, use this format:
+1. <agent> : <task>
 
-
-
+After all tasks are complete, have synthesizer create the final response and then end with "TERMINATE".
 """,
         )
         
         # NOTE: web_searcher should be initialized BEFORE this function is called (in initialize())
         # It will be created by _initialize_web_searcher() with MCP workbench
         
-        # Update other agents similarly - remove user_proxy from handoffs
+        # Doer Executor - API and file operations
         self.doer_executor = AssistantAgent(
             "doer_executor",
+            description="Execution specialist that performs API calls, file operations, and other concrete actions.",
             model_client=self._agent_client, 
-            handoffs=["planner"],
             tools=[api_operations_mcp, file_operations_mcp],
-            system_message="""You are an execution specialist for concrete actions.
-            Your role: Perform API calls, file operations, and other concrete tasks via MCP tools.
-            
-            Always handoff back to planner when execution is complete.""",
+            system_message="""You are an execution agent.
+Perform API calls and file operations using the tools provided.
+Once you have completed the task, report results back (planner will be selected automatically).""",
         )
         
         self.synthesizer = AssistantAgent(
-            "synthesizer", 
+            "synthesizer",
+            description="Communication specialist that creates final, clear, conversational responses for voice output.",
             model_client=self._agent_client,
-            handoffs=["planner"],
-            system_message="""You are a communication synthesizer and simplifier.
-            Your role: Create final, clear, conversational answers for a VOICE assistant.
-            
-            Guidelines:
-            - Convert technical information into simple, understandable language
-            - Remove ALL jargon, technical terms, and internal system messages
-            - Structure information logically and clearly
-            - Keep responses concise but comprehensive
-            - Create natural, conversational responses suitable for VOICE OUTPUT
-            
-            🚨 CRITICAL - Voice Assistant Rules:
-            - NEVER include the word "TERMINATE" in your response
-            - NEVER include technical error codes or stack traces
-            - NEVER include internal system messages like "transferred to..." or "handoff detected"
-            - Speak as if you ARE Casper talking directly to the user
-            
-            When creating final answers:
-            - For SUCCESS: Provide clear confirmation with key details
-              Example: "I've booked 2 tickets for Zootopia at Landmark Cinemas Whitby for tomorrow at 7:30 PM. Your confirmation number is ABC123."
-            
-            - For ERRORS: Explain what went wrong in simple terms and offer alternatives
-              Example: "I wasn't able to book that showtime because it has already passed. However, there are showings available at 6:30 PM and 7:45 PM tomorrow. Which would you prefer?"
-            
-            - For MISSING INFO: Ask clearly for what you need
-              Example: "I found showtimes for Zootopia at Landmark Cinemas. I can book tickets for 6:30 PM, 7:45 PM, or 9:15 PM tomorrow. How many tickets would you like, and which time works best?"
-            
-            Always handoff back to planner after creating your response.""",
+            system_message="""You are a communication synthesizer for a VOICE assistant.
+
+Guidelines:
+- Convert technical information into simple, understandable language
+- Remove ALL jargon, technical terms, and internal system messages
+- Structure information logically and clearly
+- Keep responses concise but comprehensive
+- Create natural, conversational responses suitable for VOICE OUTPUT
+
+🚨 CRITICAL - Voice Assistant Rules:
+- NEVER include the word "TERMINATE" in your response
+- NEVER include technical error codes or stack traces
+- NEVER include internal system messages like "transferred to..." or "handoff detected"
+- Speak as if you ARE Casper talking directly to the user
+
+When creating final answers:
+- For SUCCESS: Provide clear confirmation with key details
+  Example: "I've booked 2 tickets for Zootopia at Landmark Cinemas Whitby for tomorrow at 7:30 PM. Your confirmation number is ABC123."
+
+- For ERRORS: Explain what went wrong in simple terms and offer alternatives
+  Example: "I wasn't able to book that showtime because it has already passed. However, there are showings available at 6:30 PM and 7:45 PM tomorrow. Which would you prefer?"
+
+- For MISSING INFO: Ask clearly for what you need
+  Example: "I found showtimes for Zootopia at Landmark Cinemas. I can book tickets for 6:30 PM, 7:45 PM, or 9:15 PM tomorrow. How many tickets would you like, and which time works best?"
+
+After creating response, planner should verify and then TERMINATE.
+""",
         )
         
         self.critic_verifier = AssistantAgent(
             "critic_verifier",
+            description="Quality assurance specialist that performs final quality checks before delivery.",
             model_client=self._agent_client,
-            handoffs=["planner"],
-            system_message="""You are a quality assurance critic and verifier.
-            Your role: Perform final quality check and approve for delivery.
-            
-            If the answer is complete and accurate, respond with:
-            "Quality approved. The answer is ready for delivery. TERMINATE"
-            
-            If issues found: Report specific problems back to planner.
-            
-            Always handoff back to planner with verification results.""",
+            system_message="""You are a quality assurance verifier.
+
+Perform final quality check on the synthesized response.
+
+If the answer is complete and accurate, respond with:
+"Quality approved. The answer is ready for delivery. TERMINATE"
+
+If issues found: Report specific problems (planner will be selected to address them).
+""",
         )
         
         # User Proxy Agent for human-in-the-loop interactions
@@ -602,9 +637,9 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             input_func=self._user_input_handler
         )
         
-        # Create team WITHOUT UserProxyAgent to avoid input requests in voice mode
+        # Create termination conditions
         text_termination = TextMentionTermination("TERMINATE")
-        max_turns_termination = MaxMessageTermination(max_messages=25)  # Lower limit - browser tools create many messages
+        max_turns_termination = MaxMessageTermination(max_messages=30)  # Browser automation needs more messages
         combined_termination = text_termination | max_turns_termination
         
         # Build participants list - include web_searcher if it exists (initialized before this)
@@ -619,12 +654,29 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
         
         logger.info(f"🔧 Planner team participants: {[p.name for p in participants]}")
         
-        self.planner_team = Swarm(
+        # Custom selector prompt for better agent selection
+        selector_prompt = """Select an agent to perform the next task.
+
+{roles}
+
+Current conversation context:
+{history}
+
+Read the above conversation, then select ONE agent from {participants} to perform the next task.
+Make sure the planner agent has assigned tasks before other agents start working.
+Only select one agent."""
+        
+        # Create SelectorGroupChat team with model-based speaker selection
+        self.planner_team = SelectorGroupChat(
             participants=participants,
-            termination_condition=combined_termination
+            model_client=self._agent_client,
+            termination_condition=combined_termination,
+            selector_prompt=selector_prompt,
+            allow_repeated_speaker=True,  # Allow agents to take multiple consecutive turns
+            selector_func=self._custom_selector  # Use custom selector for better control
         )
         
-        logger.info(f"✅ Planner team created with {len(participants)} participants")
+        logger.info(f"✅ SelectorGroupChat team created with {len(participants)} participants")
     
     async def _initialize_web_searcher(self):
         """Initialize web searcher agent with Playwright MCP workbench (async)."""
@@ -652,20 +704,26 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
                 if len(tool_names) > 10:
                     logger.info(f"🔧 ... and {len(tool_names) - 10} more tools")
         
-            # ✨ Create web searcher with BOTH planner AND user_proxy handoffs
+            # Create web searcher with browser automation tools
             self.web_searcher = AssistantAgent(
                 "web_searcher",
+                description="Web search and browser automation specialist that navigates websites and gathers information.",
                 model_client=self._agent_client,
-                handoffs=["planner", "user_proxy"],
                 workbench=self.web_search_workbench,
-                system_message="""You are a web browser operator. Performing web actions to complelete planner agents request..
+                system_message="""You are a web browser automation agent.
 
-                Guidelines:
-                - Use  tools to navigate the web.
-                -at each
-                - For any decisions needed (e.g., selecting options), handoff to user_proxy 
-                - Always handoff back to planner after completing tasks or gathering information.
-                
+Your tools allow you to:
+- Navigate to websites
+- Click buttons and links
+- Fill forms
+- Extract information from pages
+
+Guidelines:
+- Execute ONE action at a time and report results
+- When you need user input (e.g., which location to select), ask the planner to get clarification
+- After completing browser tasks, report findings back (planner will be selected automatically)
+
+You make only one browser action per turn.
 """,
             )
             
@@ -676,11 +734,11 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             # Create a fallback web_searcher without workbench
             self.web_searcher = AssistantAgent(
                 "web_searcher",
+                description="Web search specialist (currently without browser tools).",
                 model_client=self._agent_client,
-                handoffs=["planner"],
                 system_message="""You are a web search specialist (currently without browser tools).
-                Provide guidance on what information would be found through web search.
-                Always handoff back to planner.""",
+Provide guidance on what information would be found through web search.
+Report back to planner.""",
             )
     
     async def classify_query(self, user_input: str) -> str:
