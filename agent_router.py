@@ -617,7 +617,7 @@ After all tasks complete, have synthesizer create final response, then "TERMINAT
         # Doer Executor - API and file operations (NOT browser automation)
         self.doer_executor = AssistantAgent(
             "doer_executor",
-            description="Execution specialist for API calls and file operations. NOT for browser automation - use web_searcher for that.",
+            description="API and file operations specialist ONLY. Does NOT handle websites, web browsers, or online bookings. For ANY website task (including ticket booking), use web_searcher instead.",
             model_client=self._agent_client, 
             tools=[api_operations_mcp, file_operations_mcp],
             system_message="""You are an execution agent for API calls and file operations.
@@ -760,7 +760,7 @@ Only select one agent."""
             # Create web searcher with browser automation tools and reflection enabled
             self.web_searcher = AssistantAgent(
                 "web_searcher",
-                description="Web search and browser automation specialist that navigates websites and gathers information.",
+                description="Web browser automation specialist. Handles ALL website interactions including navigation, clicking buttons, filling forms, AND completing purchases/bookings online. Use for ANY task involving websites.",
                 model_client=self._agent_client,
                 workbench=self.web_search_workbench,
                 reflect_on_tool_use=True,  # CRITICAL: Forces agent to reflect after tool calls and generate natural language responses
@@ -1013,6 +1013,11 @@ This is a web search request. IMMEDIATELY handoff to web_searcher with instructi
                     
                     message_count += 1
                     source = getattr(message, 'source', 'unknown').upper()
+                    
+                    # Skip non-message objects (like TaskResult)
+                    if not hasattr(message, 'content'):
+                        logger.debug(f"Skipping {type(message).__name__} (no content attribute)")
+                        continue
                     
                     # Debug: log message type and content type
                     logger.debug(f"Message type: {type(message).__name__}, content type: {type(message.content).__name__}")
