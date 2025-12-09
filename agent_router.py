@@ -519,6 +519,17 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
         last_speaker = getattr(last_message, 'source', None)
         message_type = type(last_message).__name__
         
+        # Extract questions from planner's delegation messages
+        if last_speaker == 'planner' and message_type == 'TextMessage':
+            content = getattr(last_message, 'content', '')
+            # Look for user_proxy delegation pattern: "user_proxy : <task>"
+            import re
+            user_proxy_match = re.search(r'user_proxy\s*:\s*([^\n]+)', content, re.IGNORECASE)
+            if user_proxy_match:
+                question = user_proxy_match.group(1).strip()
+                self.last_planner_question = question
+                logger.debug(f"📝 Extracted user_proxy task: {question}")
+        
         # After specialized agents complete their work, return to planner for coordination
         # (unless planner just spoke)
         specialized_agents = ['web_searcher', 'doer_executor', 'user_proxy']
@@ -560,7 +571,12 @@ Your team members are:
 You only plan and delegate tasks - you do not execute them yourself.
 
 When assigning tasks, use this format:
-1. <agent> : <task>
+1. <agent> : <specific task with clear question if asking user>
+
+IMPORTANT for user_proxy:
+- When delegating to user_proxy, write the EXACT question you want asked
+- Example: "user_proxy : Which movie would you like to watch and how many tickets do you need?"
+- NOT: "user_proxy : Confirm movie details" (too vague)
 
 After all tasks are complete, have synthesizer create the final response and then end with "TERMINATE".
 """,
@@ -632,8 +648,7 @@ If issues found: Report specific problems (planner will be selected to address t
         # This agent allows planner to ask user questions during execution
         self.user_proxy = UserProxyAgent(
             "user_proxy",
-            description="""Human user - Use when you need user input, decisions, or clarifications.
-            Always specify exactly what information you need when handing off to this agent.""",
+            description="Human user who can provide input, make decisions, and give clarifications when needed.",
             input_func=self._user_input_handler
         )
         
