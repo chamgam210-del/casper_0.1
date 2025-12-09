@@ -896,7 +896,6 @@ Task name:"""
             
             response = await self._router_client.create(
                 messages=[{"role": "user", "content": prompt}],
-                model=self.router_model,
                 max_tokens=20
             )
             
@@ -941,7 +940,6 @@ Response:"""
             
             response = await self._router_client.create(
                 messages=[{"role": "user", "content": prompt}],
-                model=self.router_model,
                 max_tokens=30
             )
             
