@@ -608,7 +608,14 @@ IMPORTANT for web_searcher:
 - "web_searcher : Click on the 'Running Man' movie"
 - web_searcher will execute, summarize results, and ask what's next
 
-After all tasks complete, have synthesizer create final response, then "TERMINATE".
+COMPLETION WORKFLOW - CRITICAL:
+BEFORE terminating, you MUST:
+1. Ask user_proxy to confirm task completion
+   Example: "user_proxy : Were you able to complete the booking? Please confirm yes or no."
+2. If user says NO/not done: Continue troubleshooting with web_searcher
+3. If user says YES/done: ONLY THEN have synthesizer create final response and TERMINATE
+
+NEVER assume task is complete - ALWAYS get user confirmation first.
 """,
         )
         
@@ -693,7 +700,7 @@ If issues found: Report specific problems (planner will be selected to address t
         
         # Create termination conditions
         text_termination = TextMentionTermination("TERMINATE")
-        max_turns_termination = MaxMessageTermination(max_messages=30)  # Browser automation needs more messages
+        max_turns_termination = MaxMessageTermination(max_messages=100)  # Browser automation needs many steps
         combined_termination = text_termination | max_turns_termination
         
         # Build participants list - include web_searcher if it exists (initialized before this)
@@ -728,7 +735,7 @@ Only select one agent."""
             selector_prompt=selector_prompt,
             allow_repeated_speaker=True,  # Allow agents to take multiple consecutive turns
             selector_func=self._custom_selector,  # Use custom selector for better control
-            max_turns=50  # Prevent infinite loops and limit context growth
+            max_turns=100  # Allow complex browser workflows to complete
         )
         
         logger.info(f"✅ SelectorGroupChat team created with {len(participants)} participants")
