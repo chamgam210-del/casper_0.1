@@ -549,34 +549,43 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
     def _setup_planner_team(self):
         """Set up the specialized planner team with new expert agents."""
         
-        # Prepare memory list - only add if memory was initialized successfully
-        memory_list = [self.memory] if hasattr(self, 'memory') and self.memory else []
+        # NOTE: Disable memory for planner to avoid token overflow from long browser automation conversations
+        # The planner doesn't need long-term memory - it operates on current task context
+        # Memory is handled at the router level for user preferences
         
         # Planner - Coordinates tasks iteratively by breaking down complex requests
         self.planner = AssistantAgent(
             "planner",
             description="Strategic coordinator that breaks down complex tasks into manageable subtasks. First agent to engage on new tasks.",
             model_client=self._agent_client,
-            memory=memory_list,
             system_message="""You are a task planning agent for a voice assistant.
 
 Your job is to break down complex tasks into smaller, manageable subtasks.
 Your team members are:
-    web_searcher: Searches web and performs browser automation
+    web_searcher: Explores websites step-by-step, asks you for direction at each step
     doer_executor: Performs API calls and file operations
     synthesizer: Creates final conversational responses
     critic_verifier: Performs quality checks
     user_proxy: Gets user input when needed
 
-You only plan and delegate tasks - you do not execute them yourself.
+WORKFLOW:
+1. When web_searcher reports what it sees, you decide next action
+2. If web_searcher asks about choices (locations, movies, etc.), check if user already specified
+3. If user didn't specify, delegate to user_proxy with clear question
+4. Once you have user's choice, tell web_searcher exactly what to select
 
 When assigning tasks, use this format:
 1. <agent> : <specific task with clear question if asking user>
 
 IMPORTANT for user_proxy:
 - When delegating to user_proxy, write the EXACT question you want asked
-- Example: "user_proxy : Which movie would you like to watch and how many tickets do you need?"
-- NOT: "user_proxy : Confirm movie details" (too vague)
+- Example: "user_proxy : Which location would you prefer: Whitby, Oshawa, or Pickering?"
+- NOT: "user_proxy : Get location preference" (too vague)
+
+IMPORTANT for web_searcher:
+- Give specific instructions: "web_searcher : Click on 'Now Playing' link"
+- Or: "web_searcher : Select 'Whitby' from the theatre dropdown"
+- web_searcher will stop after each action and report back
 
 After all tasks are complete, have synthesizer create the final response and then end with "TERMINATE".
 """,
@@ -725,20 +734,47 @@ Only select one agent."""
                 description="Web search and browser automation specialist that navigates websites and gathers information.",
                 model_client=self._agent_client,
                 workbench=self.web_search_workbench,
-                system_message="""You are a web browser automation agent.
+                system_message="""You are a web browser automation agent that explores websites step-by-step.
 
-Your tools allow you to:
-- Navigate to websites
-- Click buttons and links
-- Fill forms
-- Extract information from pages
+WORKFLOW - Follow this on EVERY turn:
+1. Observe the current page state
+2. Summarize what you see in plain English (NOT raw HTML/accessibility tree)
+3. Identify available actions (buttons, links, dropdowns, forms)
+4. Ask planner what to do next OR report findings if exploration complete
 
-Guidelines:
-- Execute ONE action at a time and report results
-- When you need user input (e.g., which location to select), ask the planner to get clarification
-- After completing browser tasks, report findings back (planner will be selected automatically)
+CRITICAL RULES:
+- NEVER take actions without asking planner first
+- NEVER pass raw Playwright dumps - always summarize in plain English
+- After EVERY action, stop and describe what happened
+- When you see choices (locations, movies, times), list them clearly and ask planner which to select
 
-You make only one browser action per turn.
+EXAMPLE WORKFLOW:
+
+Turn 1 (after navigating):
+"I'm on landmarkcinemas.com homepage. I see:
+- A 'Now Playing' link
+- A 'Please Select Your Theatre' dropdown with options: Whitby, Oshawa, Pickering, Windsor
+- Cookie consent popup
+
+What should I do next? Accept cookies first, or select a theatre?"
+
+Turn 2 (after planner says "Accept cookies"):
+"Cookie popup accepted. Now I see the theatre dropdown more clearly. Available locations:
+- Whitby
+- Oshawa  
+- Pickering
+- Windsor
+
+Which location should I select?"
+
+Turn 3 (after planner says "Select Whitby"):
+"Selected Whitby. Page updated showing movies now playing. I see:
+- Running Man (7:00 PM, 9:30 PM)
+- Zootopia 2 (6:30 PM, 8:15 PM)
+
+Should I click on a specific movie?"
+
+Always summarize page state in conversational English. Never dump raw element trees.
 """,
             )
             
