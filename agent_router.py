@@ -727,7 +727,9 @@ Only select one agent."""
             termination_condition=combined_termination,
             selector_prompt=selector_prompt,
             allow_repeated_speaker=True,  # Allow agents to take multiple consecutive turns
-            selector_func=self._custom_selector  # Use custom selector for better control
+            selector_func=self._custom_selector,  # Use custom selector for better control
+            max_turns=50,  # Prevent infinite loops
+            context_length=100000  # Leave 28k tokens for system/output (128k total - 28k = 100k)
         )
         
         logger.info(f"✅ SelectorGroupChat team created with {len(participants)} participants")
@@ -902,7 +904,7 @@ Task name:"""
             
             task_name = response.messages[-1].content.strip()
             # Clean up common LLM formatting artifacts
-            task_name = task_name.strip('"\'\.\n')
+            task_name = task_name.strip('"\'.\n')
             logger.info(f"📝 Generated task name: '{task_name}'")
             return task_name
             
