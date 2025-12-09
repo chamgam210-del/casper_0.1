@@ -728,8 +728,7 @@ Only select one agent."""
             selector_prompt=selector_prompt,
             allow_repeated_speaker=True,  # Allow agents to take multiple consecutive turns
             selector_func=self._custom_selector,  # Use custom selector for better control
-            max_turns=50,  # Prevent infinite loops
-            context_length=100000  # Leave 28k tokens for system/output (128k total - 28k = 100k)
+            max_turns=50  # Prevent infinite loops and limit context growth
         )
         
         logger.info(f"✅ SelectorGroupChat team created with {len(participants)} participants")
