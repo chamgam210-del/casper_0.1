@@ -147,6 +147,7 @@ class AgentRouter:
         # Background planner task tracking
         self.active_planner_task = None  # Currently running planner task
         self.planner_result_callback = None  # Callback when planner completes
+        self.active_tasks = {}  # task_id -> {"name": str, "query": str, "started_at": datetime}
         
         # Conversation tracking for memory summarization
         self.conversation_buffer = []  # Buffer to collect conversation messages
@@ -880,6 +881,86 @@ Provide guidance on what information would be found through web search.
 Report back to planner.""",
             )
     
+    async def generate_task_name(self, user_query: str) -> str:
+        """
+        Generate a concise, descriptive name for a planner task using LLM.
+        Returns: Short task name (e.g., "Movie Booking", "Research Project", "File Management")
+        """
+        try:
+            prompt = f"""Generate a very short (2-4 words) task name for this user request.
+Just return the task name, nothing else.
+
+User request: {user_query}
+
+Task name:"""
+            
+            response = await self._router_client.create(
+                messages=[{"role": "user", "content": prompt}],
+                model=self.router_model,
+                max_tokens=20
+            )
+            
+            task_name = response.content.strip()
+            # Clean up common LLM formatting artifacts
+            task_name = task_name.strip('"\'\.\n')
+            logger.info(f"📝 Generated task name: '{task_name}'")
+            return task_name
+            
+        except Exception as e:
+            logger.error(f"Error generating task name: {e}")
+            # Fallback to simple extraction from first few words
+            words = user_query.split()[:3]
+            return " ".join(words).capitalize()
+    
+    async def check_active_task_relevance(self, user_input: str) -> Optional[str]:
+        """
+        Check if user input relates to any active planner task.
+        Returns: task_id if relevant, None otherwise
+        """
+        if not self.active_tasks:
+            return None
+        
+        try:
+            # Build context of active tasks
+            tasks_context = "\n".join([
+                f"- Task '{info['name']}': {info['query']}"
+                for task_id, info in self.active_tasks.items()
+            ])
+            
+            prompt = f"""Determine if the user's new message is related to any active task.
+
+Active tasks:
+{tasks_context}
+
+User's new message: {user_input}
+
+If the message is clearly continuing/asking about an active task, respond with JUST the task name.
+If it's a completely new request, respond with: NEW
+
+Response:"""
+            
+            response = await self._router_client.create(
+                messages=[{"role": "user", "content": prompt}],
+                model=self.router_model,
+                max_tokens=30
+            )
+            
+            result = response.content.strip()
+            
+            # Check if result matches any task name
+            if result != "NEW":
+                for task_id, info in self.active_tasks.items():
+                    if info['name'].lower() in result.lower() or result.lower() in info['name'].lower():
+                        logger.info(f"🎯 User input relates to active task: '{info['name']}'")
+                        return task_id
+            
+            logger.debug(f"💭 User input is a new request (not related to active tasks)")
+            return None
+            
+        except Exception as e:
+            logger.error(f"Error checking task relevance: {e}")
+            return None
+    
     async def classify_query(self, user_input: str) -> str:
         """
         Classify the user query using the router agent.
@@ -967,15 +1048,30 @@ Report back to planner.""",
     
     async def handle_planner_query(self, user_input: str) -> AsyncIterable[str]:
         """Handle complex queries with the planner team - runs in background."""
-        # Acknowledge the request immediately
-        yield "I'll work on that for you."
+        # Generate task name using LLM
+        task_name = await self.generate_task_name(user_input)
+        
+        # Create unique task ID
+        task_id = f"task_{len(self.active_tasks) + 1}_{int(datetime.now().timestamp())}"
+        
+        # Store task information
+        self.active_tasks[task_id] = {
+            "name": task_name,
+            "query": user_input,
+            "started_at": datetime.now()
+        }
+        
+        logger.info(f"🚀 Starting task '{task_name}' (ID: {task_id})")
+        
+        # Acknowledge the request with task name
+        yield f"I'll work on {task_name.lower()} for you."
         
         # Start planner team in background
-        asyncio.create_task(self._run_planner_in_background(user_input))
+        asyncio.create_task(self._run_planner_in_background(user_input, task_id, task_name))
     
-    async def _run_planner_in_background(self, user_input: str):
+    async def _run_planner_in_background(self, user_input: str, task_id: str = None, task_name: str = None):
         """Run the planner team in background without blocking user interaction."""
-        logger.info(f"� Background task: {user_input[:60]}..." if len(user_input) > 60 else f"🚀 Background task: {user_input}")
+        logger.info(f"🚀 Background task: {user_input[:60]}..." if len(user_input) > 60 else f"🚀 Background task: {user_input}")
         
         # Add to conversation buffer
         self.conversation_buffer.append({"role": "user", "content": user_input})
@@ -1243,10 +1339,20 @@ This is a web search request. IMMEDIATELY handoff to web_searcher with instructi
             if self.planner_result_callback:
                 await self.planner_result_callback(answer_clean)
             
+            # Clean up completed task
+            if task_id and task_id in self.active_tasks:
+                logger.info(f"✅ Task '{task_name}' completed and removed from active tasks")
+                del self.active_tasks[task_id]
+            
         except Exception as e:
             logger.error(f"Error in planner team: {e}")
             if self.planner_result_callback:
                 await self.planner_result_callback(f"I encountered an error processing your request: {str(e)}")
+            
+            # Clean up failed task
+            if task_id and task_id in self.active_tasks:
+                logger.info(f"❌ Task '{task_name}' failed and removed from active tasks")
+                del self.active_tasks[task_id]
     
     async def process_user_input(
         self,
@@ -1278,6 +1384,21 @@ This is a web search request. IMMEDIATELY handoff to web_searcher with instructi
         # Also skip if it's just a single word followed by punctuation
         if len(user_input_stripped.split()) == 1 and user_input_stripped.rstrip('.!?').lower() in filler_words:
             logger.debug(f"⏭️ Skipping filler word: '{user_input_stripped}'")
+            return
+        
+        # ✨ NEW: Check if this relates to an active task
+        related_task_id = await self.check_active_task_relevance(user_input)
+        
+        if related_task_id:
+            # User is continuing an active task - send directly to planner team
+            task_info = self.active_tasks[related_task_id]
+            logger.info(f"📨 Routing to active task '{task_info['name']}' instead of creating new conversation")
+            
+            # Queue the input for the active planner task
+            # Note: This assumes planner team is waiting for user input via user_proxy
+            if self.user_input_queue:
+                await self.user_input_queue.put(user_input)
+                logger.info(f"📬 Queued input for active task: {user_input}")
             return
         
         # Classify the query
