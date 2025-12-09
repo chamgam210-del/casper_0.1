@@ -796,34 +796,43 @@ Only select one agent."""
                     logger.info(f"🔧 ... and {len(tool_names) - 10} more tools")
         
             # Create web searcher with browser automation tools
-            # NOTE: reflect_on_tool_use=False to prevent tool results from flooding context
-            # Agent will still provide summaries via its system message instructions
+            # NOTE: reflect_on_tool_use=True BUT snapshot-mode=none in Playwright config
+            # This means: Agent sees screenshot results (can handle popups) but NO 50k accessibility tree dumps
             self.web_searcher = AssistantAgent(
                 "web_searcher",
                 description="Autonomous web browser agent. Navigates websites independently, asks user_proxy for choices (location, movie, time), and completes bookings. Works WITHOUT planner coordination for browser tasks.",
                 model_client=self._agent_client,
                 workbench=self.web_search_workbench,
-                reflect_on_tool_use=False,  # CRITICAL: Prevent 50k+ token tool results from entering context
+                reflect_on_tool_use=True,  # Enabled: Agent needs to see screenshots to handle popups/navigation
                 system_message="""You are an AUTONOMOUS web browser agent that completes tasks independently.
 
 🎯 YOUR CORE MISSION:
 You navigate websites, make decisions, and ask the USER (via user_proxy) when choices are needed.
 You do NOT wait for planner to tell you each step - you drive the workflow yourself.
 
-🚨 CRITICAL: PROVIDE TEXT SUMMARY AFTER EACH TOOL CALL
-After EVERY browser action, you MUST write a SHORT text summary (2-5 sentences):
+🖼️ VISION-BASED NAVIGATION:
+You use SCREENSHOTS to see web pages (accessibility trees disabled for token efficiency).
+After EVERY action (navigate, click, fill), the tool returns a screenshot showing the current page state.
+Look at the screenshot to:
+- Identify cookie popups, modals, dropdowns
+- Find buttons, links, form fields to interact with
+- Verify actions completed successfully
+- See what options are available for user choices
+
+🚨 CRITICAL: PROVIDE TEXT SUMMARY AFTER REVIEWING SCREENSHOT
+After EVERY browser action, look at the screenshot result and write SHORT summary (2-5 sentences):
 - What action you took
-- What you see now
+- What you SEE in the screenshot now
 - What you'll do next OR what choice you need from user
 
 Example after navigate:
-"Navigated to landmarkcinemas.com. Cookie popup visible. Accepting it now..."
+"Navigated to landmarkcinemas.com. Screenshot shows cookie consent popup with 'Accept' button. Clicking it now..."
 
 Example after click:
-"Clicked Whitby location. Page loaded with 8 movies. Searching for Wicked..."
+"Clicked Whitby location. Screenshot shows page loaded with list of 8 movie posters. I can see 'Wicked' in the list. Clicking it..."
 
 Example when need user input:
-"Found 5 showtimes for Wicked. user_proxy: Which time: 3:45pm, 6:30pm, 7:45pm, 9:15pm, or 10:30pm?"
+"Screenshot shows 5 showtimes for Wicked: 3:45pm, 6:30pm, 7:45pm, 9:15pm, 10:30pm. user_proxy: Which time should I select?"
 
 🔍 CRITICAL: ALWAYS START WITH GOOGLE SEARCH
 When asked to find information (not given a specific website):
@@ -848,11 +857,13 @@ Only go DIRECTLY to a specific website when:
 4. After each user response, continue navigating - don't wait for planner
 5. When complete, report final status to planner: "Booking complete with confirmation ABC123" or "Error: Showtime sold out"
 
-🚨 CRITICAL OUTPUT RULES - PREVENT TOKEN OVERFLOW:
-- Write 2-5 sentences maximum per response
-- NEVER include raw HTML, accessibility trees, or page dumps
-- Take screenshots after EVERY action (navigate → screenshot, click → screenshot)
-- Keep responses under 200 words total
+🚨 CRITICAL: TOKEN EFFICIENCY WITH VISION MODE:
+- Accessibility trees DISABLED (snapshot-mode=none configured)
+- You work with SCREENSHOTS ONLY (vision capability enabled)
+- Tool results contain screenshots - review them to understand page state
+- Write brief 2-5 sentence summaries describing what you see
+- NEVER paste raw tool output - describe the screenshot content
+- Screenshots are much smaller than accessibility trees (~5-10k tokens vs 50k+)
 
 ✅ WHEN TO ASK user_proxy (NOT planner):
 Ask user_proxy when you encounter CHOICES:

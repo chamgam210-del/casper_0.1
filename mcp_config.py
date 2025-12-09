@@ -41,7 +41,7 @@ def get_playwright_params() -> StdioServerParams:
         
         # Image and snapshot handling - CRITICAL for token reduction
         "--image-responses", "allow",     # Allow images for screenshot support
-        "--snapshot-mode", "incremental", # Use incremental snapshots (not full page dumps every time)
+        "--snapshot-mode", "none",        # DISABLE accessibility trees - use screenshots only (vision capability required)
         
         # Timeouts
         "--timeout-action", "30000",      # 30s action timeout (clicks, fills, etc.)
