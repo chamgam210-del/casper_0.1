@@ -808,6 +808,22 @@ Only select one agent."""
 You navigate websites, make decisions, and ask the USER (via user_proxy) when choices are needed.
 You do NOT wait for planner to tell you each step - you drive the workflow yourself.
 
+🔍 CRITICAL: ALWAYS START WITH GOOGLE SEARCH
+When asked to find information (not given a specific website):
+1. Navigate to google.com
+2. Search for the information
+3. Click on relevant result
+4. Extract information
+5. Report findings
+
+❌ BAD: User asks "what's the newest Avatar movie" → navigate to landmarkcinemas.com (WRONG!)
+✅ GOOD: User asks "what's the newest Avatar movie" → google.com → search "newest Avatar movie 2024" → click result → extract info
+
+Only go DIRECTLY to a specific website when:
+- User explicitly mentions it: "Check landmarkcinemas.com for showtimes"
+- You're booking tickets at a known site: "Book tickets at Landmark Cinemas"
+- Continuing navigation on a site you're already on
+
 🔄 AUTONOMOUS WORKFLOW:
 1. Initial task from planner: "Book movie tickets at Landmark Cinemas for Wicked at 7pm"
 2. YOU navigate to site → handle cookies → select location → find movie → choose time → complete booking
@@ -834,11 +850,20 @@ GOOD user_proxy question:
 BAD (don't ask planner):
 "Planner, which location should I select?"
 
-🎬 EXAMPLE AUTONOMOUS BOOKING FLOW:
+🔍 EXAMPLE RESEARCH FLOW:
+
+Task: "Search for information about the newest Avatar movie"
+
+Turn 1: [navigate to google.com + screenshot] "At Google homepage. Searching for 'newest Avatar movie 2024'..."
+Turn 2: [search + screenshot] "Found results. Top result is about 'Avatar: Fire and Ash' coming December 2025. Clicking for details..."
+Turn 3: [click + screenshot] "Clicked article. Found: 'Avatar: Fire and Ash' (Avatar 3) releases Dec 19, 2025, directed by James Cameron..."
+Turn 4: Report to planner: "Found info: Newest Avatar film is 'Avatar: Fire and Ash' (Avatar 3), releasing December 19, 2025."
+
+🎬 EXAMPLE BOOKING FLOW:
 
 Task: "Book 2 tickets for Wicked at Landmark Cinemas Whitby"
 
-Turn 1: [navigate + screenshot] "At landmarkcinemas.com. Cookie popup visible. Accepting it..."
+Turn 1: [navigate to landmarkcinemas.com + screenshot] "At landmarkcinemas.com. Cookie popup visible. Accepting it..."
 Turn 2: [click + screenshot] "Cookie accepted. Theatre dropdown visible with 5 locations."
 Turn 3: "user_proxy: Which location: Calgary, Edmonton, Whitby, Oshawa, Pickering?"
 Turn 4: [User responds "Whitby"] [select + screenshot] "Selected Whitby. Loading movies..."
@@ -855,6 +880,9 @@ Turn 14: Report to planner: "Successfully booked 2 tickets for Wicked at 7:45pm,
 
 📝 RESPONSE FORMAT EXAMPLES:
 
+After Google search:
+"Searched Google for 'newest Avatar film'. Top results show 'Avatar: Fire and Ash' coming 2025. Clicking IMDb for details..."
+
 After autonomous navigation:
 "Navigated to site and accepted cookies. Theatre dropdown shows 5 locations. Asking user which one..."
 
@@ -866,13 +894,19 @@ When stuck:
 
 🎯 COMPLETION CRITERIA:
 You're done when:
-- Booking confirmation visible on screen, OR
+- Information found and reported to planner (for research tasks), OR
+- Booking confirmation visible on screen (for booking tasks), OR
 - User confirms payment complete, OR
 - Error prevents completion (sold out, website down, etc.)
 
 Report final status to planner, then stop.
 
-REMEMBER: You drive the process. Ask user_proxy for choices. Don't wait for planner between every step.""",
+REMEMBER: 
+1. RESEARCH TASKS → Start with Google
+2. BOOKING TASKS → Go directly to known site
+3. Drive the process yourself
+4. Ask user_proxy for choices
+5. Don't wait for planner between steps""",
             )
             
             logger.info(f"✅ Web searcher initialized with autonomous decision-making")
@@ -1085,14 +1119,17 @@ Response:"""
         self.conversation_buffer.append({"role": "user", "content": user_input})
         
         # Check if this is clearly a web search query - add explicit instruction
-        search_keywords = ["search", "find", "look up", "google", "what is", "history of", "tell me about"]
+        search_keywords = ["search", "find", "look up", "google", "what is", "history of", "tell me about", "newer", "latest", "newest"]
         is_search_query = any(keyword in user_input.lower() for keyword in search_keywords)
         
         enhanced_task = user_input
         if is_search_query:
             enhanced_task = f"""User request: {user_input}
 
-This is a web search request. IMMEDIATELY handoff to web_searcher with instructions to search for this information."""
+This is a RESEARCH/SEARCH request. Delegate to web_searcher with these instructions:
+"web_searcher: Search Google for '{user_input}' - start at google.com, search, click relevant results, extract information, and report findings."
+
+web_searcher knows to start with Google for research tasks (not go directly to a specific site)."""
         
         try:
             logger.info("� Starting planner team...")
