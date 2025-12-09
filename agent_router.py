@@ -894,12 +894,13 @@ User request: {user_query}
 
 Task name:"""
             
-            response = await self._router_client.create(
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=20
+            # Use router agent (simpler than direct client)
+            response = await self.router.run(
+                task=prompt,
+                cancellation_token=None
             )
             
-            task_name = response.content.strip()
+            task_name = response.messages[-1].content.strip()
             # Clean up common LLM formatting artifacts
             task_name = task_name.strip('"\'\.\n')
             logger.info(f"📝 Generated task name: '{task_name}'")
@@ -938,12 +939,13 @@ If it's a completely new request, respond with: NEW
 
 Response:"""
             
-            response = await self._router_client.create(
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=30
+            # Use router agent (simpler than direct client)
+            response = await self.router.run(
+                task=prompt,
+                cancellation_token=None
             )
             
-            result = response.content.strip()
+            result = response.messages[-1].content.strip()
             
             # Check if result matches any task name
             if result != "NEW":
