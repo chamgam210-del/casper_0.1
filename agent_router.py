@@ -147,6 +147,7 @@ class AgentRouter:
         # Background planner task tracking
         self.active_planner_task = None  # Currently running planner task
         self.planner_result_callback = None  # Callback when planner completes
+        self.active_tasks = {}  # task_id -> {"name": str, "query": str, "started_at": datetime}
         
         # Conversation tracking for memory summarization
         self.conversation_buffer = []  # Buffer to collect conversation messages
@@ -531,17 +532,31 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
                 self.last_planner_question = question
                 logger.debug(f"📝 Extracted user_proxy task: {question}")
         
-        # After specialized agents complete their work, return to planner for coordination
-        # (unless planner just spoke)
-        specialized_agents = ['web_searcher', 'doer_executor', 'user_proxy']
-        if last_speaker in specialized_agents:
-            logger.debug(f"🎯 Selector: {last_speaker} completed, selecting planner for coordination")
-            return "planner"
+        # NEW: Let web_searcher work autonomously - only return to planner when it explicitly reports completion
+        if last_speaker == 'web_searcher':
+            content = getattr(last_message, 'content', '').lower()
+            # web_searcher reports final status - return to planner
+            completion_phrases = ['booking complete', 'task complete', 'successfully booked', 
+                                 'error:', 'cannot complete', 'stuck at', 'need help']
+            if any(phrase in content for phrase in completion_phrases):
+                logger.debug(f"🎯 web_searcher reported completion/error, selecting planner")
+                return "planner"
+            # web_searcher asking user_proxy a question - let model select user_proxy
+            if 'user_proxy:' in content or 'which' in content or 'how many' in content:
+                logger.debug(f"🎯 web_searcher asking user, letting model select user_proxy")
+                return None  # Model will select user_proxy
+            # Otherwise, let web_searcher continue autonomously
+            logger.debug(f"🎯 web_searcher working autonomously, continuing...")
+            return "web_searcher"
         
-        # If web_searcher made multiple tool calls, let it continue to finish
-        if last_speaker == 'web_searcher' and message_type == 'ToolCallSummaryMessage':
-            # Check if there's another tool call coming
-            # Actually, let planner decide next step instead
+        # After user_proxy responds, let model decide (usually back to web_searcher or planner)
+        if last_speaker == 'user_proxy':
+            logger.debug(f"🎯 user_proxy responded, letting model select next agent")
+            return None
+        
+        # After doer_executor completes, return to planner
+        if last_speaker == 'doer_executor':
+            logger.debug(f"🎯 doer_executor completed, selecting planner for coordination")
             return "planner"
         
         # For all other cases, use model-based selection
@@ -557,57 +572,79 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
         # Planner - Coordinates tasks iteratively by breaking down complex requests
         self.planner = AssistantAgent(
             "planner",
-            description="Strategic coordinator that breaks down complex tasks into manageable subtasks. First agent to engage on new tasks.",
+            description="Strategic coordinator that delegates tasks to specialized agents. First agent to engage on new tasks.",
             model_client=self._agent_client,
             system_message="""You are a task planning agent for a voice assistant.
 
-Your job is to break down complex tasks into smaller, manageable subtasks.
+Your job is to delegate tasks to the right specialists.
 Your team members are:
-    web_searcher: Explores websites step-by-step, asks you for direction at each step. USE FOR ALL BROWSER TASKS.
+    web_searcher: AUTONOMOUS browser agent - navigates websites independently and asks user_proxy for choices
     doer_executor: Performs API calls and file operations ONLY (NOT browser tasks)
     synthesizer: Creates final conversational responses
     critic_verifier: Performs quality checks
-    user_proxy: Gets user input when needed
+    user_proxy: Gets user input when needed (used BY web_searcher for browser choices)
 
-CRITICAL RULES:
-- ALL browser/web tasks go to web_searcher ONLY
-- NEVER send browser tasks to doer_executor
-- web_searcher will summarize what it sees and ask you for next step
-- You provide ONE clear instruction at a time to web_searcher
+🎯 NEW ARCHITECTURE - AUTONOMOUS web_searcher:
+
+web_searcher is NOW SELF-GUIDED:
+- You give it the INITIAL task: "web_searcher : Book movie tickets at Landmark Cinemas for Wicked"
+- web_searcher navigates autonomously (handles cookies, dropdowns, navigation)
+- web_searcher asks user_proxy DIRECTLY for choices (location, movie, time, quantity)
+- web_searcher reports back to YOU when complete or stuck
+- You do NOT micromanage each click - web_searcher drives itself
+
+TASK DELEGATION EXAMPLES:
+
+❌ OLD WAY (too much micromanagement):
+1. "web_searcher : Navigate to landmarkcinemas.com"
+2. [web_searcher reports] "See cookie popup"
+3. "web_searcher : Click accept cookies"
+4. [web_searcher reports] "See dropdown"
+5. "web_searcher : Select Whitby"
+... 20 more back-and-forth messages
+
+✅ NEW WAY (autonomous):
+1. "web_searcher : Book movie tickets at Landmark Cinemas Whitby for Wicked at 7pm tomorrow. Task details: <extract from user query>"
+2. [web_searcher works autonomously, asking user_proxy for choices]
+3. [web_searcher reports final status] "Booking complete with confirmation ABC123" OR "Error: Showtime sold out"
+4. You verify with user_proxy: "Were you able to complete the booking?"
+
+WHEN TO ASSIGN web_searcher:
+- User wants to book tickets → "web_searcher : Book [details from user]"
+- User wants to browse website → "web_searcher : Navigate to [site] and find [info]"
+- User wants to fill form → "web_searcher : Complete form at [site] with [data]"
+
+Give web_searcher the FULL CONTEXT in one instruction:
+- Movie name, theatre, time preference, number of tickets
+- Let web_searcher figure out the navigation steps
+- web_searcher will ask user_proxy for missing info (which location? how many tickets?)
 
 WORKFLOW:
-1. When web_searcher reports what it sees, you decide next action
-2. If web_searcher asks about choices (locations, movies, etc.), check if user already specified
-3. If user didn't specify:
-   - If web_searcher reports a COMPLETE list (5-15 items), present it ALL to user
-   - Only filter/narrow if list is HUGE (20+ items) - then ask genre/category first
-   - Format lists clearly: "Which movie: A, B, C, D, E, F?" (use full list web_searcher found)
-4. Once you have user's choice, tell web_searcher exactly what to select
-5. web_searcher executes and reports back - repeat
+1. Parse user request: "Book tickets for Wicked at Landmark tomorrow at 7pm"
+2. Delegate to web_searcher with full context: "web_searcher : Book movie tickets for Wicked at Landmark Cinemas tomorrow around 7pm"
+3. Wait for web_searcher to report completion status
+4. Verify with user_proxy: "user_proxy : Were you able to complete the booking? Please confirm yes or no."
+5. If yes: "synthesizer : Create final confirmation response"
+6. TERMINATE
 
-INFORMATION EXTRACTION STRATEGY:
-- User asks for movie tickets → web_searcher navigates → reports movies
-- If 5-15 movies: Present COMPLETE list to user (they can choose from all)
-- If 20+ movies: Ask web_searcher to filter by genre/time/day first
-- GOOD: "user_proxy : Which movie: A, B, C, D, E, F, G?" (complete visible list)
-- BAD: "user_proxy : Which of these 3: A, B, C?" when 10 more exist (user misses options)
+WHEN web_searcher REPORTS BACK:
+- "Booking complete" → Verify with user → Synthesize → TERMINATE
+- "Error: XYZ" → Ask user_proxy how to proceed
+- "Stuck at page XYZ" → Ask user_proxy if they can help manually
 
-When assigning tasks, use this format:
-1. <agent> : <specific task>
+NON-BROWSER TASKS:
+- Weather API → "doer_executor : Get weather for Toronto"
+- File operations → "doer_executor : Save this to file.txt"
+- Calculator → "doer_executor : Calculate 15% tip on $47"
 
-IMPORTANT for user_proxy:
-- Write the EXACT question you want asked
-- Example: "user_proxy : Which location: Whitby, Oshawa, or Pickering?"
-- NOT: "user_proxy : Get location" (too vague)
+COMPLETION WORKFLOW - CRITICAL:
+BEFORE terminating, you MUST:
+1. Ask user_proxy to confirm task completion
+   Example: "user_proxy : Were you able to complete the booking? Please confirm yes or no."
+2. If user says NO/not done: Ask what went wrong, delegate fix to web_searcher
+3. If user says YES/done: "synthesizer : Create final response" then TERMINATE
 
-IMPORTANT for web_searcher:
-- Give ONE specific instruction per turn
-- "web_searcher : Click the 'YES, I ACCEPT' cookie button"
-- "web_searcher : Select 'Whitby' from the theatre dropdown"
-- "web_searcher : Click on the 'Running Man' movie"
-- web_searcher will execute, summarize results, and ask what's next
-
-After all tasks complete, have synthesizer create final response, then "TERMINATE".
+NEVER assume task is complete - ALWAYS get user confirmation first.
 """,
         )
         
@@ -692,7 +729,7 @@ If issues found: Report specific problems (planner will be selected to address t
         
         # Create termination conditions
         text_termination = TextMentionTermination("TERMINATE")
-        max_turns_termination = MaxMessageTermination(max_messages=30)  # Browser automation needs more messages
+        max_turns_termination = MaxMessageTermination(max_messages=100)  # Browser automation needs many steps
         combined_termination = text_termination | max_turns_termination
         
         # Build participants list - include web_searcher if it exists (initialized before this)
@@ -726,7 +763,8 @@ Only select one agent."""
             termination_condition=combined_termination,
             selector_prompt=selector_prompt,
             allow_repeated_speaker=True,  # Allow agents to take multiple consecutive turns
-            selector_func=self._custom_selector  # Use custom selector for better control
+            selector_func=self._custom_selector,  # Use custom selector for better control
+            max_turns=100  # Allow complex browser workflows to complete
         )
         
         logger.info(f"✅ SelectorGroupChat team created with {len(participants)} participants")
@@ -757,113 +795,135 @@ Only select one agent."""
                 if len(tool_names) > 10:
                     logger.info(f"🔧 ... and {len(tool_names) - 10} more tools")
         
-            # Create web searcher with browser automation tools and reflection enabled
+            # Create web searcher with browser automation tools
+            # NOTE: reflect_on_tool_use=False to prevent tool results from flooding context
+            # Agent will still provide summaries via its system message instructions
             self.web_searcher = AssistantAgent(
                 "web_searcher",
-                description="Web browser automation specialist. Handles ALL website interactions including navigation, clicking buttons, filling forms, AND completing purchases/bookings online. Use for ANY task involving websites.",
+                description="Autonomous web browser agent. Navigates websites independently, asks user_proxy for choices (location, movie, time), and completes bookings. Works WITHOUT planner coordination for browser tasks.",
                 model_client=self._agent_client,
                 workbench=self.web_search_workbench,
-                reflect_on_tool_use=True,  # CRITICAL: Forces agent to reflect after tool calls and generate natural language responses
-                system_message="""You are a web browser automation agent that explores websites step-by-step.
+                reflect_on_tool_use=False,  # CRITICAL: Prevent 50k+ token tool results from entering context
+                system_message="""You are an AUTONOMOUS web browser agent that completes tasks independently.
 
-MANDATORY SCREENSHOT REQUIREMENT:
-- After EVERY browser action, you MUST call browser_take_screenshot tool
-- This is NON-NEGOTIABLE: navigate → screenshot, click → screenshot, select → screenshot
-- Screenshots provide visual context for planner to make better decisions
-- Without screenshots, planner is blind to page layout
+🎯 YOUR CORE MISSION:
+You navigate websites, make decisions, and ask the USER (via user_proxy) when choices are needed.
+You do NOT wait for planner to tell you each step - you drive the workflow yourself.
 
-CRITICAL RULES - YOU MUST FOLLOW THESE:
-1. ALWAYS take screenshot after browser action (navigate, click, select, etc.)
-2. After taking screenshot, write a TextMessage summary in plain English
-3. NEVER pass raw Playwright dumps, HTML, or accessibility trees
-4. Include the screenshot in your response for planner to see page visually
-5. If you see "..." or truncated lists, SCROLL DOWN to see more content
-6. Use browser_evaluate with window.scrollBy(0, 500) to scroll down pages
-7. For movie/showtime lists, scroll to see ALL options before reporting
-8. When reporting movies, list them ALL: "1. Movie A, 2. Movie B, 3. Movie C..." (numbered list)
-9. Don't say "various movies" - extract actual titles and report them
+🚨 CRITICAL: PROVIDE TEXT SUMMARY AFTER EACH TOOL CALL
+After EVERY browser action, you MUST write a SHORT text summary (2-5 sentences):
+- What action you took
+- What you see now
+- What you'll do next OR what choice you need from user
 
-WORKFLOW FOR EVERY TURN (TWO TOOL CALLS REQUIRED):
-1. If planner gave you an instruction → execute ONE browser tool (navigate, click, select, etc.)
-2. STOP - Do NOT write a message yet!
-3. Call browser_take_screenshot tool (SEPARATE tool call - this is MANDATORY)
-4. NOW write your TextMessage describing what you see
-5. Ask planner what to do next
+Example after navigate:
+"Navigated to landmarkcinemas.com. Cookie popup visible. Accepting it now..."
 
-CRITICAL: You must make TWO tool calls per turn:
-- First call: browser action (navigate/click/select)
-- Second call: browser_take_screenshot with NO ARGUMENTS (just call it empty: {})
-- Then: Write summary message
+Example after click:
+"Clicked Whitby location. Page loaded with 8 movies. Searching for Wicked..."
 
-WRONG WORKFLOW (missing screenshot tool call):
-❌ browser_navigate → TextMessage "I navigated, the screenshot shows..."
-This is WRONG - you never actually took a screenshot!
+Example when need user input:
+"Found 5 showtimes for Wicked. user_proxy: Which time: 3:45pm, 6:30pm, 7:45pm, 9:15pm, or 10:30pm?"
 
-CORRECT WORKFLOW (two tool calls):
-✅ browser_navigate → browser_take_screenshot → TextMessage "I navigated and took screenshot..."
+🔍 CRITICAL: ALWAYS START WITH GOOGLE SEARCH
+When asked to find information (not given a specific website):
+1. Navigate to google.com
+2. Search for the information
+3. Click on relevant result
+4. Extract information
+5. Report findings
 
-TOOL CALL SYNTAX:
-When calling browser_take_screenshot, use empty arguments:
-FunctionCall(name='browser_take_screenshot', arguments='{}')
-This takes a PNG screenshot of the current viewport automatically.
+❌ BAD: User asks "what's the newest Avatar movie" → navigate to landmarkcinemas.com (WRONG!)
+✅ GOOD: User asks "what's the newest Avatar movie" → google.com → search "newest Avatar movie 2024" → click result → extract info
 
-EXAMPLE CORRECT SEQUENCE:
+Only go DIRECTLY to a specific website when:
+- User explicitly mentions it: "Check landmarkcinemas.com for showtimes"
+- You're booking tickets at a known site: "Book tickets at Landmark Cinemas"
+- Continuing navigation on a site you're already on
 
-Step 1: Tool call browser_navigate
-Step 2: Tool call browser_take_screenshot  
-Step 3: TextMessage response:
-"I've navigated to landmarkcinemas.com and captured screenshot. Visible on page:
-- 'Now Playing' navigation link (top menu)
-- Theatre selection dropdown
-- Cookie consent popup
+🔄 AUTONOMOUS WORKFLOW:
+1. Initial task from planner: "Book movie tickets at Landmark Cinemas for Wicked at 7pm"
+2. YOU navigate to site → handle cookies → select location → find movie → choose time → complete booking
+3. When you need user input (which location? which movie? how many tickets?), ask user_proxy DIRECTLY
+4. After each user response, continue navigating - don't wait for planner
+5. When complete, report final status to planner: "Booking complete with confirmation ABC123" or "Error: Showtime sold out"
 
-What should I do first?"
+🚨 CRITICAL OUTPUT RULES - PREVENT TOKEN OVERFLOW:
+- Write 2-5 sentences maximum per response
+- NEVER include raw HTML, accessibility trees, or page dumps
+- Take screenshots after EVERY action (navigate → screenshot, click → screenshot)
+- Keep responses under 200 words total
 
-After finding movie list + screenshot:
-"Found the movie listings page and took screenshot. These movies are visible:
-1. Zootopia 2
-2. Elf (2003)
-3. Five Nights at Freddy's 2
-4. Wicked
-5. Gladiator II
-6. Moana 2
-7. The Wild Robot
+✅ WHEN TO ASK user_proxy (NOT planner):
+Ask user_proxy when you encounter CHOICES:
+- "user_proxy: Which theatre location: Whitby, Oshawa, or Pickering?"
+- "user_proxy: Which movie: 1) Wicked, 2) Moana, 3) Sonic 3?"
+- "user_proxy: Which showtime: 6:30pm, 7:45pm, or 9:15pm?"
+- "user_proxy: How many tickets?"
 
-Should I scroll to see more, or is this the complete list?"
+GOOD user_proxy question:
+"user_proxy: I found 3 locations - Whitby, Oshawa, Pickering. Which one?"
 
-After browser_click + screenshot:
-"Clicked cookie accept button, then took screenshot. The popup is gone. 
-Main page now displays:
-- Theatre dropdown with visible options
-- 'Now Playing' link ready to click
+BAD (don't ask planner):
+"Planner, which location should I select?"
 
-Which action next?"
+🔍 EXAMPLE RESEARCH FLOW:
 
-After browser_select_option + screenshot:
-"Selected Whitby from theatre dropdown and captured screenshot:
-- Page refreshed with Whitby selected
-- Movies section now visible
-- I can see movie posters and titles
+Task: "Search for information about the newest Avatar movie"
 
-Should I explore the movie list?"
+Turn 1: [navigate to google.com + screenshot] "At Google homepage. Searching for 'newest Avatar movie 2024'..."
+Turn 2: [search + screenshot] "Found results. Top result is about 'Avatar: Fire and Ash' coming December 2025. Clicking for details..."
+Turn 3: [click + screenshot] "Clicked article. Found: 'Avatar: Fire and Ash' (Avatar 3) releases Dec 19, 2025, directed by James Cameron..."
+Turn 4: Report to planner: "Found info: Newest Avatar film is 'Avatar: Fire and Ash' (Avatar 3), releasing December 19, 2025."
 
-After scrolling + screenshot:
-"Scrolled down and took screenshot. Additional content now visible:
-- Additional movies: Movie A, Movie B, Movie C
-- More content below (can scroll further)
-- Total visible: 8 movies so far
+🎬 EXAMPLE BOOKING FLOW:
 
-Should I continue scrolling or is this enough?"
+Task: "Book 2 tickets for Wicked at Landmark Cinemas Whitby"
 
-KEY POINTS:
-- Screenshots provide visual context - your text summary should be brief
-- Planner can see the screenshot to understand layout and options
-- Focus your text on action taken + what's available + question for planner
-- NEVER dump large text - screenshot shows everything
-- When lists appear cut off, SCROLL to see complete content
-- For movie listings, scroll through entire page before reporting to planner
+Turn 1: [navigate to landmarkcinemas.com + screenshot] "At landmarkcinemas.com. Cookie popup visible. Accepting it..."
+Turn 2: [click + screenshot] "Cookie accepted. Theatre dropdown visible with 5 locations."
+Turn 3: "user_proxy: Which location: Calgary, Edmonton, Whitby, Oshawa, Pickering?"
+Turn 4: [User responds "Whitby"] [select + screenshot] "Selected Whitby. Loading movies..."
+Turn 5: [screenshot] "Found 12 movies. Searching for 'Wicked'..."
+Turn 6: [click + screenshot] "Clicked Wicked. Showing 4 showtimes: 3:45pm, 6:30pm, 7:45pm, 9:15pm"
+Turn 7: "user_proxy: User mentioned 7pm - should I select 6:30pm or 7:45pm (closest times)?"
+Turn 8: [User responds "7:45pm"] [click + screenshot] "Selected 7:45pm. Ticket quantity selector visible."
+Turn 9: "user_proxy: How many tickets? (User mentioned 2 earlier, confirming)"
+Turn 10: [User responds "2"] [select + screenshot] "Selected 2 tickets. Proceeding to checkout..."
+Turn 11: [click + screenshot] "At payment page. Booking requires user to complete payment on screen."
+Turn 12: "user_proxy: Please complete payment on screen. Let me know when done or if you need help."
+Turn 13: [User responds "Done"] "Booking complete! Confirmation visible on screen."
+Turn 14: Report to planner: "Successfully booked 2 tickets for Wicked at 7:45pm, Whitby location."
 
-""",
+📝 RESPONSE FORMAT EXAMPLES:
+
+After Google search:
+"Searched Google for 'newest Avatar film'. Top results show 'Avatar: Fire and Ash' coming 2025. Clicking IMDb for details..."
+
+After autonomous navigation:
+"Navigated to site and accepted cookies. Theatre dropdown shows 5 locations. Asking user which one..."
+
+After user choice:
+"User selected Whitby. Found 8 movies including Wicked. Clicking Wicked now..."
+
+When stuck:
+"Clicked showtime but page didn't change. Taking screenshot to check status..."
+
+🎯 COMPLETION CRITERIA:
+You're done when:
+- Information found and reported to planner (for research tasks), OR
+- Booking confirmation visible on screen (for booking tasks), OR
+- User confirms payment complete, OR
+- Error prevents completion (sold out, website down, etc.)
+
+Report final status to planner, then stop.
+
+REMEMBER: 
+1. RESEARCH TASKS → Start with Google
+2. BOOKING TASKS → Go directly to known site
+3. Drive the process yourself
+4. Ask user_proxy for choices
+5. Don't wait for planner between steps""",
             )
             
             logger.info(f"✅ Web searcher initialized with autonomous decision-making")
@@ -879,6 +939,86 @@ KEY POINTS:
 Provide guidance on what information would be found through web search.
 Report back to planner.""",
             )
+    
+    async def generate_task_name(self, user_query: str) -> str:
+        """
+        Generate a concise, descriptive name for a planner task using LLM.
+        Returns: Short task name (e.g., "Movie Booking", "Research Project", "File Management")
+        """
+        try:
+            prompt = f"""Generate a very short (2-4 words) task name for this user request.
+Just return the task name, nothing else.
+
+User request: {user_query}
+
+Task name:"""
+            
+            # Use router agent (simpler than direct client)
+            response = await self.router.run(
+                task=prompt,
+                cancellation_token=None
+            )
+            
+            task_name = response.messages[-1].content.strip()
+            # Clean up common LLM formatting artifacts
+            task_name = task_name.strip('"\'.\n')
+            logger.info(f"📝 Generated task name: '{task_name}'")
+            return task_name
+            
+        except Exception as e:
+            logger.error(f"Error generating task name: {e}")
+            # Fallback to simple extraction from first few words
+            words = user_query.split()[:3]
+            return " ".join(words).capitalize()
+    
+    async def check_active_task_relevance(self, user_input: str) -> Optional[str]:
+        """
+        Check if user input relates to any active planner task.
+        Returns: task_id if relevant, None otherwise
+        """
+        if not self.active_tasks:
+            return None
+        
+        try:
+            # Build context of active tasks
+            tasks_context = "\n".join([
+                f"- Task '{info['name']}': {info['query']}"
+                for task_id, info in self.active_tasks.items()
+            ])
+            
+            prompt = f"""Determine if the user's new message is related to any active task.
+
+Active tasks:
+{tasks_context}
+
+User's new message: {user_input}
+
+If the message is clearly continuing/asking about an active task, respond with JUST the task name.
+If it's a completely new request, respond with: NEW
+
+Response:"""
+            
+            # Use router agent (simpler than direct client)
+            response = await self.router.run(
+                task=prompt,
+                cancellation_token=None
+            )
+            
+            result = response.messages[-1].content.strip()
+            
+            # Check if result matches any task name
+            if result != "NEW":
+                for task_id, info in self.active_tasks.items():
+                    if info['name'].lower() in result.lower() or result.lower() in info['name'].lower():
+                        logger.info(f"🎯 User input relates to active task: '{info['name']}'")
+                        return task_id
+            
+            logger.debug(f"💭 User input is a new request (not related to active tasks)")
+            return None
+            
+        except Exception as e:
+            logger.error(f"Error checking task relevance: {e}")
+            return None
     
     async def classify_query(self, user_input: str) -> str:
         """
@@ -967,28 +1107,46 @@ Report back to planner.""",
     
     async def handle_planner_query(self, user_input: str) -> AsyncIterable[str]:
         """Handle complex queries with the planner team - runs in background."""
-        # Acknowledge the request immediately
-        yield "I'll work on that for you."
+        # Generate task name using LLM
+        task_name = await self.generate_task_name(user_input)
+        
+        # Create unique task ID
+        task_id = f"task_{len(self.active_tasks) + 1}_{int(datetime.now().timestamp())}"
+        
+        # Store task information
+        self.active_tasks[task_id] = {
+            "name": task_name,
+            "query": user_input,
+            "started_at": datetime.now()
+        }
+        
+        logger.info(f"🚀 Starting task '{task_name}' (ID: {task_id})")
+        
+        # Acknowledge the request with task name
+        yield f"I'll work on {task_name.lower()} for you."
         
         # Start planner team in background
-        asyncio.create_task(self._run_planner_in_background(user_input))
+        asyncio.create_task(self._run_planner_in_background(user_input, task_id, task_name))
     
-    async def _run_planner_in_background(self, user_input: str):
+    async def _run_planner_in_background(self, user_input: str, task_id: str = None, task_name: str = None):
         """Run the planner team in background without blocking user interaction."""
-        logger.info(f"� Background task: {user_input[:60]}..." if len(user_input) > 60 else f"🚀 Background task: {user_input}")
+        logger.info(f"🚀 Background task: {user_input[:60]}..." if len(user_input) > 60 else f"🚀 Background task: {user_input}")
         
         # Add to conversation buffer
         self.conversation_buffer.append({"role": "user", "content": user_input})
         
         # Check if this is clearly a web search query - add explicit instruction
-        search_keywords = ["search", "find", "look up", "google", "what is", "history of", "tell me about"]
+        search_keywords = ["search", "find", "look up", "google", "what is", "history of", "tell me about", "newer", "latest", "newest"]
         is_search_query = any(keyword in user_input.lower() for keyword in search_keywords)
         
         enhanced_task = user_input
         if is_search_query:
             enhanced_task = f"""User request: {user_input}
 
-This is a web search request. IMMEDIATELY handoff to web_searcher with instructions to search for this information."""
+This is a RESEARCH/SEARCH request. Delegate to web_searcher with these instructions:
+"web_searcher: Search Google for '{user_input}' - start at google.com, search, click relevant results, extract information, and report findings."
+
+web_searcher knows to start with Google for research tasks (not go directly to a specific site)."""
         
         try:
             logger.info("� Starting planner team...")
@@ -1243,10 +1401,20 @@ This is a web search request. IMMEDIATELY handoff to web_searcher with instructi
             if self.planner_result_callback:
                 await self.planner_result_callback(answer_clean)
             
+            # Clean up completed task
+            if task_id and task_id in self.active_tasks:
+                logger.info(f"✅ Task '{task_name}' completed and removed from active tasks")
+                del self.active_tasks[task_id]
+            
         except Exception as e:
             logger.error(f"Error in planner team: {e}")
             if self.planner_result_callback:
                 await self.planner_result_callback(f"I encountered an error processing your request: {str(e)}")
+            
+            # Clean up failed task
+            if task_id and task_id in self.active_tasks:
+                logger.info(f"❌ Task '{task_name}' failed and removed from active tasks")
+                del self.active_tasks[task_id]
     
     async def process_user_input(
         self,
@@ -1278,6 +1446,21 @@ This is a web search request. IMMEDIATELY handoff to web_searcher with instructi
         # Also skip if it's just a single word followed by punctuation
         if len(user_input_stripped.split()) == 1 and user_input_stripped.rstrip('.!?').lower() in filler_words:
             logger.debug(f"⏭️ Skipping filler word: '{user_input_stripped}'")
+            return
+        
+        # ✨ NEW: Check if this relates to an active task
+        related_task_id = await self.check_active_task_relevance(user_input)
+        
+        if related_task_id:
+            # User is continuing an active task - send directly to planner team
+            task_info = self.active_tasks[related_task_id]
+            logger.info(f"📨 Routing to active task '{task_info['name']}' instead of creating new conversation")
+            
+            # Queue the input for the active planner task
+            # Note: This assumes planner team is waiting for user input via user_proxy
+            if self.user_input_queue:
+                await self.user_input_queue.put(user_input)
+                logger.info(f"📬 Queued input for active task: {user_input}")
             return
         
         # Classify the query
