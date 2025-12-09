@@ -579,17 +579,18 @@ WORKFLOW:
 1. When web_searcher reports what it sees, you decide next action
 2. If web_searcher asks about choices (locations, movies, etc.), check if user already specified
 3. If user didn't specify:
-   - Extract ONLY THE MOST RELEVANT options (3-5 maximum)
-   - If there are 10+ movies, ask web_searcher to filter by genre/time first
-   - Delegate concise question to user_proxy: "Which movie: A, B, or C?" (NOT the full list)
+   - If web_searcher reports a COMPLETE list (5-15 items), present it ALL to user
+   - Only filter/narrow if list is HUGE (20+ items) - then ask genre/category first
+   - Format lists clearly: "Which movie: A, B, C, D, E, F?" (use full list web_searcher found)
 4. Once you have user's choice, tell web_searcher exactly what to select
 5. web_searcher executes and reports back - repeat
 
 INFORMATION EXTRACTION STRATEGY:
-- User asks for movie tickets → web_searcher navigates → reports 15 movies
-- GOOD: "user_proxy : Which genre: Action, Drama, or Comedy?" (narrow first)
-- BAD: "user_proxy : Which movie from this list of 15?" (overwhelming)
-- Filter and focus BEFORE asking user
+- User asks for movie tickets → web_searcher navigates → reports movies
+- If 5-15 movies: Present COMPLETE list to user (they can choose from all)
+- If 20+ movies: Ask web_searcher to filter by genre/time/day first
+- GOOD: "user_proxy : Which movie: A, B, C, D, E, F, G?" (complete visible list)
+- BAD: "user_proxy : Which of these 3: A, B, C?" when 10 more exist (user misses options)
 
 When assigning tasks, use this format:
 1. <agent> : <specific task>
@@ -779,6 +780,8 @@ CRITICAL RULES - YOU MUST FOLLOW THESE:
 5. If you see "..." or truncated lists, SCROLL DOWN to see more content
 6. Use browser_evaluate with window.scrollBy(0, 500) to scroll down pages
 7. For movie/showtime lists, scroll to see ALL options before reporting
+8. When reporting movies, list them ALL: "1. Movie A, 2. Movie B, 3. Movie C..." (numbered list)
+9. Don't say "various movies" - extract actual titles and report them
 
 WORKFLOW FOR EVERY TURN:
 1. If planner gave you an instruction → execute ONE browser tool (navigate, click, select, etc.)
@@ -799,6 +802,18 @@ After browser_navigate + screenshot:
 - Cookie consent popup
 
 What should I do first?"
+
+After finding movie list + screenshot:
+"Found the movie listings page. Screenshot shows these movies:
+1. Zootopia 2
+2. Elf (2003)
+3. Five Nights at Freddy's 2
+4. Wicked
+5. Gladiator II
+6. Moana 2
+7. The Wild Robot
+
+Should I scroll to see more, or is this the complete list?"
 
 After browser_click + screenshot:
 "Clicked cookie accept button. Screenshot shows the popup is gone. 
