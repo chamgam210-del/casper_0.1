@@ -902,7 +902,7 @@ Task name:"""
             
             task_name = response.messages[-1].content.strip()
             # Clean up common LLM formatting artifacts
-            task_name = task_name.strip('"\'\.\n')
+            task_name = task_name.strip('"\'.\n')
             logger.info(f"📝 Generated task name: '{task_name}'")
             return task_name
             
