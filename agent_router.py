@@ -776,6 +776,9 @@ CRITICAL RULES - YOU MUST FOLLOW THESE:
 2. After taking screenshot, write a TextMessage summary in plain English
 3. NEVER pass raw Playwright dumps, HTML, or accessibility trees
 4. Include the screenshot in your response for planner to see page visually
+5. If you see "..." or truncated lists, SCROLL DOWN to see more content
+6. Use browser_evaluate with window.scrollBy(0, 500) to scroll down pages
+7. For movie/showtime lists, scroll to see ALL options before reporting
 
 WORKFLOW FOR EVERY TURN:
 1. If planner gave you an instruction → execute ONE browser tool (navigate, click, select, etc.)
@@ -813,11 +816,21 @@ After browser_select_option + screenshot:
 
 Should I explore the movie list?"
 
+After scrolling + screenshot:
+"Scrolled down the page. Screenshot shows:
+- Additional movies now visible: Movie A, Movie B, Movie C
+- More content below (can scroll further)
+- Total visible: 8 movies so far
+
+Should I continue scrolling or is this enough?"
+
 KEY POINTS:
 - Screenshots provide visual context - your text summary should be brief
 - Planner can see the screenshot to understand layout and options
 - Focus your text on action taken + what's available + question for planner
 - NEVER dump large text - screenshot shows everything
+- When lists appear cut off, SCROLL to see complete content
+- For movie listings, scroll through entire page before reporting to planner
 
 """,
             )

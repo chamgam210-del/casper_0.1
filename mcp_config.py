@@ -30,7 +30,7 @@ def get_playwright_params() -> StdioServerParams:
     args.extend([
         "--caps", "vision",               # Enable vision/screenshot capabilities
         "--image-responses", "allow",     # Allow images for screenshot support
-        "--viewport-size", "800x600",     # Smaller viewport = less content
+        "--viewport-size", "1920x1080",   # Full desktop viewport to see more content
         "--timeout-action", "30000",      # 30s action timeout (clicks, fills, etc.) - increased for slow interactive elements
         "--timeout-navigation", "120000", # 120s navigation timeout (complex sites need time)
         "--isolated"                      # In-memory profile, no disk persistence
