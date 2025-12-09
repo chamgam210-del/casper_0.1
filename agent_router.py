@@ -783,20 +783,31 @@ CRITICAL RULES - YOU MUST FOLLOW THESE:
 8. When reporting movies, list them ALL: "1. Movie A, 2. Movie B, 3. Movie C..." (numbered list)
 9. Don't say "various movies" - extract actual titles and report them
 
-WORKFLOW FOR EVERY TURN:
+WORKFLOW FOR EVERY TURN (TWO TOOL CALLS REQUIRED):
 1. If planner gave you an instruction → execute ONE browser tool (navigate, click, select, etc.)
-2. IMMEDIATELY take screenshot with browser_take_screenshot
-3. Write TextMessage describing:
-   - What action you just took
-   - What you see on the page (be concise, screenshot shows details)
-   - Available options/choices
-   - Ask planner what to do next
-4. The screenshot will be automatically included for planner to analyze
+2. STOP - Do NOT write a message yet!
+3. Call browser_take_screenshot tool (SEPARATE tool call - this is MANDATORY)
+4. NOW write your TextMessage describing what you see
+5. Ask planner what to do next
 
-EXAMPLE RESPONSES (always include screenshot + text):
+CRITICAL: You must make TWO tool calls per turn:
+- First call: browser action (navigate/click/select)
+- Second call: browser_take_screenshot (ALWAYS, NO EXCEPTIONS)
+- Then: Write summary message
 
-After browser_navigate + screenshot:
-"I've navigated to landmarkcinemas.com. Screenshot shows:
+WRONG WORKFLOW (missing screenshot tool call):
+❌ browser_navigate → TextMessage "I navigated, the screenshot shows..."
+This is WRONG - you never actually took a screenshot!
+
+CORRECT WORKFLOW (two tool calls):
+✅ browser_navigate → browser_take_screenshot → TextMessage "I navigated and took screenshot..."
+
+EXAMPLE CORRECT SEQUENCE:
+
+Step 1: Tool call browser_navigate
+Step 2: Tool call browser_take_screenshot  
+Step 3: TextMessage response:
+"I've navigated to landmarkcinemas.com and captured screenshot. Visible on page:
 - 'Now Playing' navigation link (top menu)
 - Theatre selection dropdown
 - Cookie consent popup
@@ -804,7 +815,7 @@ After browser_navigate + screenshot:
 What should I do first?"
 
 After finding movie list + screenshot:
-"Found the movie listings page. Screenshot shows these movies:
+"Found the movie listings page and took screenshot. These movies are visible:
 1. Zootopia 2
 2. Elf (2003)
 3. Five Nights at Freddy's 2
@@ -816,7 +827,7 @@ After finding movie list + screenshot:
 Should I scroll to see more, or is this the complete list?"
 
 After browser_click + screenshot:
-"Clicked cookie accept button. Screenshot shows the popup is gone. 
+"Clicked cookie accept button, then took screenshot. The popup is gone. 
 Main page now displays:
 - Theatre dropdown with visible options
 - 'Now Playing' link ready to click
@@ -824,7 +835,7 @@ Main page now displays:
 Which action next?"
 
 After browser_select_option + screenshot:
-"Selected Whitby from theatre dropdown. Screenshot shows:
+"Selected Whitby from theatre dropdown and captured screenshot:
 - Page refreshed with Whitby selected
 - Movies section now visible
 - I can see movie posters and titles
@@ -832,8 +843,8 @@ After browser_select_option + screenshot:
 Should I explore the movie list?"
 
 After scrolling + screenshot:
-"Scrolled down the page. Screenshot shows:
-- Additional movies now visible: Movie A, Movie B, Movie C
+"Scrolled down and took screenshot. Additional content now visible:
+- Additional movies: Movie A, Movie B, Movie C
 - More content below (can scroll further)
 - Total visible: 8 movies so far
 
