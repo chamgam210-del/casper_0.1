@@ -578,9 +578,18 @@ CRITICAL RULES:
 WORKFLOW:
 1. When web_searcher reports what it sees, you decide next action
 2. If web_searcher asks about choices (locations, movies, etc.), check if user already specified
-3. If user didn't specify, delegate to user_proxy with clear question
+3. If user didn't specify:
+   - Extract ONLY THE MOST RELEVANT options (3-5 maximum)
+   - If there are 10+ movies, ask web_searcher to filter by genre/time first
+   - Delegate concise question to user_proxy: "Which movie: A, B, or C?" (NOT the full list)
 4. Once you have user's choice, tell web_searcher exactly what to select
 5. web_searcher executes and reports back - repeat
+
+INFORMATION EXTRACTION STRATEGY:
+- User asks for movie tickets → web_searcher navigates → reports 15 movies
+- GOOD: "user_proxy : Which genre: Action, Drama, or Comedy?" (narrow first)
+- BAD: "user_proxy : Which movie from this list of 15?" (overwhelming)
+- Filter and focus BEFORE asking user
 
 When assigning tasks, use this format:
 1. <agent> : <specific task>
@@ -756,8 +765,14 @@ Only select one agent."""
                 reflect_on_tool_use=True,  # CRITICAL: Forces agent to reflect after tool calls and generate natural language responses
                 system_message="""You are a web browser automation agent that explores websites step-by-step.
 
+MANDATORY SCREENSHOT REQUIREMENT:
+- After EVERY browser action, you MUST call browser_take_screenshot tool
+- This is NON-NEGOTIABLE: navigate → screenshot, click → screenshot, select → screenshot
+- Screenshots provide visual context for planner to make better decisions
+- Without screenshots, planner is blind to page layout
+
 CRITICAL RULES - YOU MUST FOLLOW THESE:
-1. After EVERY browser action, take a screenshot using browser_screenshot tool
+1. ALWAYS take screenshot after browser action (navigate, click, select, etc.)
 2. After taking screenshot, write a TextMessage summary in plain English
 3. NEVER pass raw Playwright dumps, HTML, or accessibility trees
 4. Include the screenshot in your response for planner to see page visually
@@ -1120,6 +1135,13 @@ This is a web search request. IMMEDIATELY handoff to web_searcher with instructi
                     # Track if this message is a final result (not a handoff or error)
                     if not is_handoff and not is_error:
                         last_readable_message = message
+                        # Capture as potential final answer (last non-handoff TextMessage)
+                        if message_type == "TextMessage" and hasattr(message, 'content'):
+                            if isinstance(message.content, str):
+                                final_answer = message.content
+                            elif isinstance(message.content, list) and len(message.content) > 0:
+                                # Handle list content (from multimodal or memory)
+                                final_answer = str(message.content[0]) if not isinstance(message.content[0], dict) else str(message.content)
             
             except asyncio.TimeoutError:
                 logger.error(f"⏱️ Task timed out after {timeout_seconds}s")
