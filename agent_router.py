@@ -746,12 +746,13 @@ Only select one agent."""
                 if len(tool_names) > 10:
                     logger.info(f"🔧 ... and {len(tool_names) - 10} more tools")
         
-            # Create web searcher with browser automation tools
+            # Create web searcher with browser automation tools and reflection enabled
             self.web_searcher = AssistantAgent(
                 "web_searcher",
                 description="Web search and browser automation specialist that navigates websites and gathers information.",
                 model_client=self._agent_client,
                 workbench=self.web_search_workbench,
+                reflect_on_tool_use=True,  # CRITICAL: Forces agent to reflect after tool calls and generate natural language responses
                 system_message="""You are a web browser automation agent that explores websites step-by-step.
 
 CRITICAL RULES - YOU MUST FOLLOW THESE:
