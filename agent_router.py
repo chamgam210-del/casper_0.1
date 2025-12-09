@@ -792,7 +792,7 @@ WORKFLOW FOR EVERY TURN (TWO TOOL CALLS REQUIRED):
 
 CRITICAL: You must make TWO tool calls per turn:
 - First call: browser action (navigate/click/select)
-- Second call: browser_take_screenshot (ALWAYS, NO EXCEPTIONS)
+- Second call: browser_take_screenshot with NO ARGUMENTS (just call it empty: {})
 - Then: Write summary message
 
 WRONG WORKFLOW (missing screenshot tool call):
@@ -801,6 +801,11 @@ This is WRONG - you never actually took a screenshot!
 
 CORRECT WORKFLOW (two tool calls):
 ✅ browser_navigate → browser_take_screenshot → TextMessage "I navigated and took screenshot..."
+
+TOOL CALL SYNTAX:
+When calling browser_take_screenshot, use empty arguments:
+FunctionCall(name='browser_take_screenshot', arguments='{}')
+This takes a PNG screenshot of the current viewport automatically.
 
 EXAMPLE CORRECT SEQUENCE:
 
