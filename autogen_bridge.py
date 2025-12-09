@@ -35,6 +35,7 @@ class AutoGenManager:
         
         # Initialize agent router
         self.agent_router = get_agent_router()
+        self._initialized = False
         
         # ✨ Multi-user tracking
         self.current_speaker_id = None
@@ -43,6 +44,14 @@ class AutoGenManager:
         self.pending_speaker_intro = None  # Speaker ID waiting for name introduction
         self.unknown_speaker_count = {}  # Track how many times unknown speaker has spoken
     
+    async def initialize(self):
+        """Complete async initialization of agent router."""
+        if not self._initialized:
+            logger.info("🔄 Completing async initialization of AutoGen manager...")
+            await self.agent_router.initialize()
+            self._initialized = True
+            logger.info("✅ AutoGen manager fully initialized")
+    
     def set_current_speaker(self, speaker_id: str):
         """Update current speaker and notify agent router."""
         # Check if this is a new unknown speaker (track BEFORE updating current speaker)
@@ -50,12 +59,13 @@ class AutoGenManager:
             # Track unknown speaker - increment count every time they speak
             self.unknown_speaker_count[speaker_id] = self.unknown_speaker_count.get(speaker_id, 0) + 1
             
+            # DISABLED: Speaker introduction can block user responses to planner questions
             # After 2 utterances from unknown speaker, ask for their name
-            if self.unknown_speaker_count[speaker_id] >= 2 and self.pending_speaker_intro != speaker_id:
-                self.pending_speaker_intro = speaker_id
-                logger.info(f"⚠️ Unknown speaker {speaker_id} detected (count: {self.unknown_speaker_count[speaker_id]}) - requesting introduction")
-            else:
-                logger.info(f"🆕 New speaker {speaker_id} detected (count: {self.unknown_speaker_count[speaker_id]})")
+            # if self.unknown_speaker_count[speaker_id] >= 2 and self.pending_speaker_intro != speaker_id:
+            #     self.pending_speaker_intro = speaker_id
+            #     logger.info(f"⚠️ Unknown speaker {speaker_id} detected (count: {self.unknown_speaker_count[speaker_id]}) - requesting introduction")
+            # else:
+            logger.info(f"🆕 New speaker {speaker_id} detected (count: {self.unknown_speaker_count[speaker_id]})")
         
         if speaker_id != self.current_speaker_id:
             old_speaker = self.current_speaker_id
@@ -104,11 +114,19 @@ class AutoGenManager:
         """
         Process user input through the agent router with background processing support
         and multi-user awareness.
+        
+        Detects if user is responding to a pending question from user_proxy agent.
         """
         speaker_id = self.current_speaker_id
         speaker_name = self.get_speaker_name(speaker_id)
         
-        logger.info(f"Processing user input from {speaker_name} (ID: {speaker_id}): '{user_input}'")
+        # ✨ Check if user is responding to a pending question
+        if self.agent_router.pending_user_questions:
+            logger.info(f"💬 Answering pending question")
+            # User is answering a question from user_proxy agent
+            await self.agent_router.provide_user_response(user_input)
+            # Don't yield anything - the planner team will continue and produce output
+            return
         
         # ✨ Name identification is now handled in casper_main.py with proper gating
         # This ensures we only detect names when we're actually asking for them (after 2 utterances)

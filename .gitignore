@@ -41,3 +41,7 @@ Thumbs.db
 # Temporary test files
 test_output/
 temp/
+.pytest_cache/
+__pycache__/
+*.pyc
+test_*.py

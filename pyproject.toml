@@ -19,13 +19,16 @@ classifiers = [
 dependencies = [
     "autogen-agentchat>=0.7.5",
     "autogen-core>=0.7.5",
-    "autogen-ext[openai]>=0.7.5",
+    "autogen-ext[openai,mcp]>=0.7.5",
     "chromadb>=0.4.0",
+    "kuzu>=0.0.1",
     "livekit-agents[deepgram,silero,speechmatics,turn-detector]~=1.2",
     "livekit-plugins-noise-cancellation~=0.2",
     "livekit-plugins-openai>=1.2.16",
     "mem0ai>=1.0.0",
     "python-dotenv>=1.2.1",
+    "rank-bm25>=0.2.0",
+    "sentence-transformers>=2.0.0",
 ]
 
 [dependency-groups]
