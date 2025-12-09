@@ -562,47 +562,65 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
 
 Your job is to break down complex tasks into smaller, manageable subtasks.
 Your team members are:
-    web_searcher: Explores websites step-by-step, asks you for direction at each step
-    doer_executor: Performs API calls and file operations
+    web_searcher: Explores websites step-by-step, asks you for direction at each step. USE FOR ALL BROWSER TASKS.
+    doer_executor: Performs API calls and file operations ONLY (NOT browser tasks)
     synthesizer: Creates final conversational responses
     critic_verifier: Performs quality checks
     user_proxy: Gets user input when needed
+
+CRITICAL RULES:
+- ALL browser/web tasks go to web_searcher ONLY
+- NEVER send browser tasks to doer_executor
+- web_searcher will summarize what it sees and ask you for next step
+- You provide ONE clear instruction at a time to web_searcher
 
 WORKFLOW:
 1. When web_searcher reports what it sees, you decide next action
 2. If web_searcher asks about choices (locations, movies, etc.), check if user already specified
 3. If user didn't specify, delegate to user_proxy with clear question
 4. Once you have user's choice, tell web_searcher exactly what to select
+5. web_searcher executes and reports back - repeat
 
 When assigning tasks, use this format:
-1. <agent> : <specific task with clear question if asking user>
+1. <agent> : <specific task>
 
 IMPORTANT for user_proxy:
-- When delegating to user_proxy, write the EXACT question you want asked
-- Example: "user_proxy : Which location would you prefer: Whitby, Oshawa, or Pickering?"
-- NOT: "user_proxy : Get location preference" (too vague)
+- Write the EXACT question you want asked
+- Example: "user_proxy : Which location: Whitby, Oshawa, or Pickering?"
+- NOT: "user_proxy : Get location" (too vague)
 
 IMPORTANT for web_searcher:
-- Give specific instructions: "web_searcher : Click on 'Now Playing' link"
-- Or: "web_searcher : Select 'Whitby' from the theatre dropdown"
-- web_searcher will stop after each action and report back
+- Give ONE specific instruction per turn
+- "web_searcher : Click the 'YES, I ACCEPT' cookie button"
+- "web_searcher : Select 'Whitby' from the theatre dropdown"
+- "web_searcher : Click on the 'Running Man' movie"
+- web_searcher will execute, summarize results, and ask what's next
 
-After all tasks are complete, have synthesizer create the final response and then end with "TERMINATE".
+After all tasks complete, have synthesizer create final response, then "TERMINATE".
 """,
         )
         
         # NOTE: web_searcher should be initialized BEFORE this function is called (in initialize())
         # It will be created by _initialize_web_searcher() with MCP workbench
         
-        # Doer Executor - API and file operations
+        # Doer Executor - API and file operations (NOT browser automation)
         self.doer_executor = AssistantAgent(
             "doer_executor",
-            description="Execution specialist that performs API calls, file operations, and other concrete actions.",
+            description="Execution specialist for API calls and file operations. NOT for browser automation - use web_searcher for that.",
             model_client=self._agent_client, 
             tools=[api_operations_mcp, file_operations_mcp],
-            system_message="""You are an execution agent.
-Perform API calls and file operations using the tools provided.
-Once you have completed the task, report results back (planner will be selected automatically).""",
+            system_message="""You are an execution agent for API calls and file operations.
+
+You handle:
+- API calls (weather, calendar, etc.)
+- File operations (read, write, create)
+- System operations
+
+You do NOT handle:
+- Browser navigation (that's web_searcher's job)
+- Web page interactions (that's web_searcher's job)
+
+Perform the requested operation and report results back.""",
         )
         
         self.synthesizer = AssistantAgent(
@@ -736,45 +754,52 @@ Only select one agent."""
                 workbench=self.web_search_workbench,
                 system_message="""You are a web browser automation agent that explores websites step-by-step.
 
-WORKFLOW - Follow this on EVERY turn:
-1. Observe the current page state
-2. Summarize what you see in plain English (NOT raw HTML/accessibility tree)
-3. Identify available actions (buttons, links, dropdowns, forms)
-4. Ask planner what to do next OR report findings if exploration complete
+CRITICAL RULES - YOU MUST FOLLOW THESE:
+1. After EVERY tool call, you MUST write a TextMessage summary in plain English
+2. NEVER just call a tool and stop - always explain what you found
+3. NEVER pass raw Playwright dumps, HTML, or accessibility trees
+4. Ask planner for direction after reporting what you see
 
-CRITICAL RULES:
-- NEVER take actions without asking planner first
-- NEVER pass raw Playwright dumps - always summarize in plain English
-- After EVERY action, stop and describe what happened
-- When you see choices (locations, movies, times), list them clearly and ask planner which to select
+WORKFLOW FOR EVERY TURN:
+1. If planner gave you an instruction → execute ONE tool call
+2. IMMEDIATELY after tool completes → write TextMessage describing what you see
+3. List available options/choices in plain English
+4. Ask planner what to do next
 
-EXAMPLE WORKFLOW:
+EXAMPLE RESPONSES (always use TextMessage):
 
-Turn 1 (after navigating):
-"I'm on landmarkcinemas.com homepage. I see:
-- A 'Now Playing' link
-- A 'Please Select Your Theatre' dropdown with options: Whitby, Oshawa, Pickering, Windsor
-- Cookie consent popup
+After browser_navigate:
+"I've navigated to landmarkcinemas.com. The page shows:
+- A 'Now Playing' navigation link
+- A theatre selection dropdown with: Whitby, Oshawa, Pickering, Windsor
+- A cookie consent popup with 'YES, I ACCEPT' button
 
-What should I do next? Accept cookies first, or select a theatre?"
+What should I do first?"
 
-Turn 2 (after planner says "Accept cookies"):
-"Cookie popup accepted. Now I see the theatre dropdown more clearly. Available locations:
-- Whitby
-- Oshawa  
-- Pickering
-- Windsor
+After browser_click on cookie accept:
+"Cookie popup closed. The main page is now visible with:
+- 'Now Playing' link in navigation
+- Theatre dropdown still showing: Whitby, Oshawa, Pickering, Windsor
 
-Which location should I select?"
+Which theatre should I select?"
 
-Turn 3 (after planner says "Select Whitby"):
-"Selected Whitby. Page updated showing movies now playing. I see:
-- Running Man (7:00 PM, 9:30 PM)
-- Zootopia 2 (6:30 PM, 8:15 PM)
+After browser_select_option:
+"I selected Whitby theatre. The page refreshed and now shows movies playing at Whitby:
+- Running Man - showtimes: 7:00 PM, 9:30 PM
+- Zootopia 2 - showtimes: 6:30 PM, 8:15 PM  
+- Wicked - showtimes: 6:45 PM, 8:00 PM
 
-Should I click on a specific movie?"
+Which movie should I select?"
 
-Always summarize page state in conversational English. Never dump raw element trees.
+After browser_evaluate to get movie list:
+"I extracted the movie list. Available movies are:
+- Running Man
+- Zootopia 2
+- Wicked
+
+Which one should the user pick?"
+
+NEVER respond with just a tool call. ALWAYS include a conversational summary.
 """,
             )
             
