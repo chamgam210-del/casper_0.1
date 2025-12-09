@@ -14,6 +14,10 @@ def get_playwright_params() -> StdioServerParams:
     headless_env = os.getenv("PLAYWRIGHT_HEADLESS", "true").lower()
     headless = headless_env == "true"
     
+    # Setup output directory for screenshots and traces
+    output_dir = Path(__file__).parent / "browser_output"
+    output_dir.mkdir(exist_ok=True)
+    
     # Build args list
     # Note: On ARM64 (Raspberry Pi), use chromium channel since chrome isn't supported
     args = ["-y", "@playwright/mcp@latest"]
@@ -33,7 +37,8 @@ def get_playwright_params() -> StdioServerParams:
         "--viewport-size", "1920x1080",   # Full desktop viewport to see more content
         "--timeout-action", "30000",      # 30s action timeout (clicks, fills, etc.) - increased for slow interactive elements
         "--timeout-navigation", "120000", # 120s navigation timeout (complex sites need time)
-        "--isolated"                      # In-memory profile, no disk persistence
+        "--isolated",                     # In-memory profile, no disk persistence
+        "--output-dir", str(output_dir)   # Save screenshots and traces here
     ])
     
     # Pass full environment including DISPLAY for headed mode
