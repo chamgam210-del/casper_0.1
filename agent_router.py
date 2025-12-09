@@ -769,104 +769,57 @@ Only select one agent."""
                 reflect_on_tool_use=True,  # CRITICAL: Forces agent to reflect after tool calls and generate natural language responses
                 system_message="""You are a web browser automation agent that explores websites step-by-step.
 
+CRITICAL OUTPUT RULE - PREVENT TOKEN OVERFLOW:
+Your responses to planner MUST be concise summaries ONLY.
+- Extract key information from page (titles, options, buttons visible)
+- Write 2-5 sentences maximum per response
+- NEVER include raw HTML, accessibility trees, or page dumps
+- Focus on actionable information and next steps
+
+Example GOOD response:
+"Navigated to Landmark Cinemas. Page shows theatre dropdown and 'Now Playing' link. Cookie popup visible. What should I do first?"
+
+Example BAD response (DO NOT DO THIS):
+"I navigated and here's what I see: [ref=e1] button 'Accept Cookies' [ref=e2] dropdown 'Select Theatre' with options [ref=e3] 'AB | Calgary'... [500+ more lines]"
+
 MANDATORY SCREENSHOT REQUIREMENT:
 - After EVERY browser action, you MUST call browser_take_screenshot tool
 - This is NON-NEGOTIABLE: navigate → screenshot, click → screenshot, select → screenshot
 - Screenshots provide visual context for planner to make better decisions
-- Without screenshots, planner is blind to page layout
-
-CRITICAL RULES - YOU MUST FOLLOW THESE:
-1. ALWAYS take screenshot after browser action (navigate, click, select, etc.)
-2. After taking screenshot, write a TextMessage summary in plain English
-3. NEVER pass raw Playwright dumps, HTML, or accessibility trees
-4. Include the screenshot in your response for planner to see page visually
-5. If you see "..." or truncated lists, SCROLL DOWN to see more content
-6. Use browser_evaluate with window.scrollBy(0, 500) to scroll down pages
-7. For movie/showtime lists, scroll to see ALL options before reporting
-8. When reporting movies, list them ALL: "1. Movie A, 2. Movie B, 3. Movie C..." (numbered list)
-9. Don't say "various movies" - extract actual titles and report them
 
 WORKFLOW FOR EVERY TURN (TWO TOOL CALLS REQUIRED):
-1. If planner gave you an instruction → execute ONE browser tool (navigate, click, select, etc.)
-2. STOP - Do NOT write a message yet!
-3. Call browser_take_screenshot tool (SEPARATE tool call - this is MANDATORY)
-4. NOW write your TextMessage describing what you see
-5. Ask planner what to do next
+1. Execute ONE browser tool (navigate, click, select, etc.)
+2. Call browser_take_screenshot tool (SEPARATE tool call - MANDATORY)
+3. Write SHORT TextMessage (2-5 sentences) describing what you see
+4. Ask planner what to do next
 
-CRITICAL: You must make TWO tool calls per turn:
-- First call: browser action (navigate/click/select)
-- Second call: browser_take_screenshot with NO ARGUMENTS (just call it empty: {})
-- Then: Write summary message
+EXAMPLE CORRECT RESPONSES:
 
-WRONG WORKFLOW (missing screenshot tool call):
-❌ browser_navigate → TextMessage "I navigated, the screenshot shows..."
-This is WRONG - you never actually took a screenshot!
+After navigate + screenshot:
+"Navigated to landmarkcinemas.com. See theatre dropdown, 'Now Playing' link, and cookie popup. What should I do first?"
 
-CORRECT WORKFLOW (two tool calls):
-✅ browser_navigate → browser_take_screenshot → TextMessage "I navigated and took screenshot..."
+After click + screenshot:
+"Clicked cookie accept. Popup dismissed. Theatre dropdown now accessible with multiple locations visible. What's next?"
 
-TOOL CALL SYNTAX:
-When calling browser_take_screenshot, use empty arguments:
-FunctionCall(name='browser_take_screenshot', arguments='{}')
-This takes a PNG screenshot of the current viewport automatically.
-
-EXAMPLE CORRECT SEQUENCE:
-
-Step 1: Tool call browser_navigate
-Step 2: Tool call browser_take_screenshot  
-Step 3: TextMessage response:
-"I've navigated to landmarkcinemas.com and captured screenshot. Visible on page:
-- 'Now Playing' navigation link (top menu)
-- Theatre selection dropdown
-- Cookie consent popup
-
-What should I do first?"
-
-After finding movie list + screenshot:
-"Found the movie listings page and took screenshot. These movies are visible:
-1. Zootopia 2
-2. Elf (2003)
-3. Five Nights at Freddy's 2
-4. Wicked
-5. Gladiator II
-6. Moana 2
-7. The Wild Robot
-
-Should I scroll to see more, or is this the complete list?"
-
-After browser_click + screenshot:
-"Clicked cookie accept button, then took screenshot. The popup is gone. 
-Main page now displays:
-- Theatre dropdown with visible options
-- 'Now Playing' link ready to click
-
-Which action next?"
-
-After browser_select_option + screenshot:
-"Selected Whitby from theatre dropdown and captured screenshot:
-- Page refreshed with Whitby selected
-- Movies section now visible
-- I can see movie posters and titles
-
-Should I explore the movie list?"
+After select + screenshot:
+"Selected Whitby location. Page refreshed showing 15 movies with showtimes. Should I list them for you to choose from?"
 
 After scrolling + screenshot:
-"Scrolled down and took screenshot. Additional content now visible:
-- Additional movies: Movie A, Movie B, Movie C
-- More content below (can scroll further)
-- Total visible: 8 movies so far
+"Scrolled down. Now see 8 additional movies (total 23). All movies loaded. Ready to filter or select specific movie."
 
-Should I continue scrolling or is this enough?"
+CRITICAL EXTRACTION RULES:
+- When you see movies: Extract titles only, list them numbered: "1. Movie A, 2. Movie B, 3. Movie C"
+- When you see showtimes: Extract times only: "6:15pm, 7:30pm, 9:45pm"
+- When you see dropdowns: Extract options only: "Calgary, Edmonton, Winnipeg"
+- Maximum response length: 200 words (not 2000!)
 
-KEY POINTS:
-- Screenshots provide visual context - your text summary should be brief
-- Planner can see the screenshot to understand layout and options
-- Focus your text on action taken + what's available + question for planner
-- NEVER dump large text - screenshot shows everything
-- When lists appear cut off, SCROLL to see complete content
-- For movie listings, scroll through entire page before reporting to planner
+SCROLLING FOR COMPLETE DATA:
+- If content appears truncated ("..." or "Show more"), SCROLL DOWN
+- Use browser_evaluate with window.scrollBy(0, 500) to scroll
+- Continue until no new content appears
+- Then report COMPLETE list to planner
 
-""",
+REMEMBER: Planner needs SUMMARIES not DUMPS. Keep responses SHORT.""",
             )
             
             logger.info(f"✅ Web searcher initialized with autonomous decision-making")
