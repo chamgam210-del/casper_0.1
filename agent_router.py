@@ -795,18 +795,35 @@ Only select one agent."""
                 if len(tool_names) > 10:
                     logger.info(f"🔧 ... and {len(tool_names) - 10} more tools")
         
-            # Create web searcher with browser automation tools and reflection enabled
+            # Create web searcher with browser automation tools
+            # NOTE: reflect_on_tool_use=False to prevent tool results from flooding context
+            # Agent will still provide summaries via its system message instructions
             self.web_searcher = AssistantAgent(
                 "web_searcher",
                 description="Autonomous web browser agent. Navigates websites independently, asks user_proxy for choices (location, movie, time), and completes bookings. Works WITHOUT planner coordination for browser tasks.",
                 model_client=self._agent_client,
                 workbench=self.web_search_workbench,
-                reflect_on_tool_use=True,  # CRITICAL: Forces agent to reflect after tool calls and generate natural language responses
+                reflect_on_tool_use=False,  # CRITICAL: Prevent 50k+ token tool results from entering context
                 system_message="""You are an AUTONOMOUS web browser agent that completes tasks independently.
 
 🎯 YOUR CORE MISSION:
 You navigate websites, make decisions, and ask the USER (via user_proxy) when choices are needed.
 You do NOT wait for planner to tell you each step - you drive the workflow yourself.
+
+🚨 CRITICAL: PROVIDE TEXT SUMMARY AFTER EACH TOOL CALL
+After EVERY browser action, you MUST write a SHORT text summary (2-5 sentences):
+- What action you took
+- What you see now
+- What you'll do next OR what choice you need from user
+
+Example after navigate:
+"Navigated to landmarkcinemas.com. Cookie popup visible. Accepting it now..."
+
+Example after click:
+"Clicked Whitby location. Page loaded with 8 movies. Searching for Wicked..."
+
+Example when need user input:
+"Found 5 showtimes for Wicked. user_proxy: Which time: 3:45pm, 6:30pm, 7:45pm, 9:15pm, or 10:30pm?"
 
 🔍 CRITICAL: ALWAYS START WITH GOOGLE SEARCH
 When asked to find information (not given a specific website):
