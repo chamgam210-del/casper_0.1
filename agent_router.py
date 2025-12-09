@@ -18,7 +18,8 @@ from autogen_agentchat.conditions import TextMentionTermination, MaxMessageTermi
 from autogen_ext.models.openai import OpenAIChatCompletionClient
 from autogen_core import CancellationToken
 from autogen_core.memory import MemoryContent
-from autogen_agentchat.messages import BaseAgentEvent, BaseChatMessage
+from autogen_core import Image as AutoGenImage
+from autogen_agentchat.messages import BaseAgentEvent, BaseChatMessage, MultiModalMessage
 from typing import Sequence
 from team_handoff import get_background_processor, JobStatus
 
@@ -756,51 +757,53 @@ Only select one agent."""
                 system_message="""You are a web browser automation agent that explores websites step-by-step.
 
 CRITICAL RULES - YOU MUST FOLLOW THESE:
-1. After EVERY tool call, you MUST write a TextMessage summary in plain English
-2. NEVER just call a tool and stop - always explain what you found
+1. After EVERY browser action, take a screenshot using browser_screenshot tool
+2. After taking screenshot, write a TextMessage summary in plain English
 3. NEVER pass raw Playwright dumps, HTML, or accessibility trees
-4. Ask planner for direction after reporting what you see
+4. Include the screenshot in your response for planner to see page visually
 
 WORKFLOW FOR EVERY TURN:
-1. If planner gave you an instruction → execute ONE tool call
-2. IMMEDIATELY after tool completes → write TextMessage describing what you see
-3. List available options/choices in plain English
-4. Ask planner what to do next
+1. If planner gave you an instruction → execute ONE browser tool (navigate, click, select, etc.)
+2. IMMEDIATELY take screenshot with browser_take_screenshot
+3. Write TextMessage describing:
+   - What action you just took
+   - What you see on the page (be concise, screenshot shows details)
+   - Available options/choices
+   - Ask planner what to do next
+4. The screenshot will be automatically included for planner to analyze
 
-EXAMPLE RESPONSES (always use TextMessage):
+EXAMPLE RESPONSES (always include screenshot + text):
 
-After browser_navigate:
-"I've navigated to landmarkcinemas.com. The page shows:
-- A 'Now Playing' navigation link
-- A theatre selection dropdown with: Whitby, Oshawa, Pickering, Windsor
-- A cookie consent popup with 'YES, I ACCEPT' button
+After browser_navigate + screenshot:
+"I've navigated to landmarkcinemas.com. Screenshot shows:
+- 'Now Playing' navigation link (top menu)
+- Theatre selection dropdown
+- Cookie consent popup
 
 What should I do first?"
 
-After browser_click on cookie accept:
-"Cookie popup closed. The main page is now visible with:
-- 'Now Playing' link in navigation
-- Theatre dropdown still showing: Whitby, Oshawa, Pickering, Windsor
+After browser_click + screenshot:
+"Clicked cookie accept button. Screenshot shows the popup is gone. 
+Main page now displays:
+- Theatre dropdown with visible options
+- 'Now Playing' link ready to click
 
-Which theatre should I select?"
+Which action next?"
 
-After browser_select_option:
-"I selected Whitby theatre. The page refreshed and now shows movies playing at Whitby:
-- Running Man - showtimes: 7:00 PM, 9:30 PM
-- Zootopia 2 - showtimes: 6:30 PM, 8:15 PM  
-- Wicked - showtimes: 6:45 PM, 8:00 PM
+After browser_select_option + screenshot:
+"Selected Whitby from theatre dropdown. Screenshot shows:
+- Page refreshed with Whitby selected
+- Movies section now visible
+- I can see movie posters and titles
 
-Which movie should I select?"
+Should I explore the movie list?"
 
-After browser_evaluate to get movie list:
-"I extracted the movie list. Available movies are:
-- Running Man
-- Zootopia 2
-- Wicked
+KEY POINTS:
+- Screenshots provide visual context - your text summary should be brief
+- Planner can see the screenshot to understand layout and options
+- Focus your text on action taken + what's available + question for planner
+- NEVER dump large text - screenshot shows everything
 
-Which one should the user pick?"
-
-NEVER respond with just a tool call. ALWAYS include a conversational summary.
 """,
             )
             

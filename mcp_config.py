@@ -28,7 +28,8 @@ def get_playwright_params() -> StdioServerParams:
     
     # Efficiency parameters to reduce token usage from page snapshots
     args.extend([
-        "--image-responses", "omit",      # Skip images to save tokens
+        "--caps", "vision",               # Enable vision/screenshot capabilities
+        "--image-responses", "allow",     # Allow images for screenshot support
         "--viewport-size", "800x600",     # Smaller viewport = less content
         "--timeout-action", "30000",      # 30s action timeout (clicks, fills, etc.) - increased for slow interactive elements
         "--timeout-navigation", "120000", # 120s navigation timeout (complex sites need time)
