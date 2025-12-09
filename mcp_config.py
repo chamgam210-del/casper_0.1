@@ -30,15 +30,40 @@ def get_playwright_params() -> StdioServerParams:
         args.append("--headless")
     # When headless=false, omit the flag to run in headed mode (shows browser window)
     
-    # Efficiency parameters to reduce token usage from page snapshots
+    # Comprehensive Playwright configuration
     args.extend([
-        "--caps", "vision",               # Enable vision/screenshot capabilities
-        "--image-responses", "allow",     # Allow images for screenshot support
+        # Core capabilities
+        "--caps", "vision,pdf",           # Enable vision (screenshots/coordinates) and PDF generation
+        
+        # Browser window and display
         "--viewport-size", "1920x1080",   # Full desktop viewport to see more content
-        "--timeout-action", "30000",      # 30s action timeout (clicks, fills, etc.) - increased for slow interactive elements
+        "--device", "",                   # No device emulation (use desktop)
+        
+        # Image and snapshot handling - CRITICAL for token reduction
+        "--image-responses", "allow",     # Allow images for screenshot support
+        "--snapshot-mode", "incremental", # Use incremental snapshots (not full page dumps every time)
+        
+        # Timeouts
+        "--timeout-action", "30000",      # 30s action timeout (clicks, fills, etc.)
         "--timeout-navigation", "120000", # 120s navigation timeout (complex sites need time)
-        "--isolated",                     # In-memory profile, no disk persistence
-        "--output-dir", str(output_dir)   # Save screenshots and traces here
+        
+        # Security and privacy
+        "--isolated",                     # In-memory profile, no disk persistence between sessions
+        "--ignore-https-errors",          # Allow self-signed certificates (for testing)
+        
+        # Performance optimizations
+        "--block-service-workers",        # Block service workers (reduce background noise)
+        
+        # Console logging
+        "--console-level", "error",       # Only capture console errors (reduce token usage from logs)
+        
+        # Output and artifacts
+        "--output-dir", str(output_dir),  # Save screenshots, PDFs, traces here
+        "--save-trace",                   # Save Playwright trace for debugging
+        "--save-video", "1280x720",       # Save video recordings of sessions
+        
+        # Grant necessary permissions
+        "--grant-permissions", "geolocation,clipboard-read,clipboard-write",
     ])
     
     # Pass full environment including DISPLAY for headed mode
