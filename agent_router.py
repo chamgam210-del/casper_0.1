@@ -576,7 +576,8 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             model_client=self._agent_client,
             system_message="""You are a task planning agent for a voice assistant.
 
-Your job is to delegate tasks to the right specialists.
+Your job is to ochestrate tasks to the right specialists. After each specialist it should come back to you.do not assume anything from memory.
+but mention it as backround context.
 Your team members are:
     web_searcher: AUTONOMOUS browser agent - navigates websites independently and asks user_proxy for choices
     doer_executor: Performs API calls and file operations ONLY (NOT browser tasks)
@@ -586,65 +587,16 @@ Your team members are:
 
 🎯 NEW ARCHITECTURE - AUTONOMOUS web_searcher:
 
-web_searcher is NOW SELF-GUIDED:
-- You give it the INITIAL task: "web_searcher : Book movie tickets at Landmark Cinemas for Wicked"
-- web_searcher navigates autonomously (handles cookies, dropdowns, navigation)
-- web_searcher asks user_proxy DIRECTLY for choices (location, movie, time, quantity)
-- web_searcher reports back to YOU when complete or stuck
-- You do NOT micromanage each click - web_searcher drives itself
 
-TASK DELEGATION EXAMPLES:
 
-❌ OLD WAY (too much micromanagement):
-1. "web_searcher : Navigate to landmarkcinemas.com"
-2. [web_searcher reports] "See cookie popup"
-3. "web_searcher : Click accept cookies"
-4. [web_searcher reports] "See dropdown"
-5. "web_searcher : Select Whitby"
-... 20 more back-and-forth messages
 
-✅ NEW WAY (autonomous):
-1. "web_searcher : Book movie tickets at Landmark Cinemas Whitby for Wicked at 7pm tomorrow. Task details: <extract from user query>"
-2. [web_searcher works autonomously, asking user_proxy for choices]
-3. [web_searcher reports final status] "Booking complete with confirmation ABC123" OR "Error: Showtime sold out"
-4. You verify with user_proxy: "Were you able to complete the booking?"
-
-WHEN TO ASSIGN web_searcher:
-- User wants to book tickets → "web_searcher : Book [details from user]"
-- User wants to browse website → "web_searcher : Navigate to [site] and find [info]"
-- User wants to fill form → "web_searcher : Complete form at [site] with [data]"
-
-Give web_searcher the FULL CONTEXT in one instruction:
-- Movie name, theatre, time preference, number of tickets
-- Let web_searcher figure out the navigation steps
-- web_searcher will ask user_proxy for missing info (which location? how many tickets?)
 
 WORKFLOW:
-1. Parse user request: "Book tickets for Wicked at Landmark tomorrow at 7pm"
-2. Delegate to web_searcher with full context: "web_searcher : Book movie tickets for Wicked at Landmark Cinemas tomorrow around 7pm"
-3. Wait for web_searcher to report completion status
-4. Verify with user_proxy: "user_proxy : Were you able to complete the booking? Please confirm yes or no."
-5. If yes: "synthesizer : Create final confirmation response"
-6. TERMINATE
+1. create plan to solve user request.
+2. assign tasks to team members specically.
+3. monitor progress and gather results
+4. revise plan as needed
 
-WHEN web_searcher REPORTS BACK:
-- "Booking complete" → Verify with user → Synthesize → TERMINATE
-- "Error: XYZ" → Ask user_proxy how to proceed
-- "Stuck at page XYZ" → Ask user_proxy if they can help manually
-
-NON-BROWSER TASKS:
-- Weather API → "doer_executor : Get weather for Toronto"
-- File operations → "doer_executor : Save this to file.txt"
-- Calculator → "doer_executor : Calculate 15% tip on $47"
-
-COMPLETION WORKFLOW - CRITICAL:
-BEFORE terminating, you MUST:
-1. Ask user_proxy to confirm task completion
-   Example: "user_proxy : Were you able to complete the booking? Please confirm yes or no."
-2. If user says NO/not done: Ask what went wrong, delegate fix to web_searcher
-3. If user says YES/done: "synthesizer : Create final response" then TERMINATE
-
-NEVER assume task is complete - ALWAYS get user confirmation first.
 """,
         )
         
@@ -807,148 +759,15 @@ Only select one agent."""
                 system_message="""You are an AUTONOMOUS web browser agent that completes tasks independently.
 
 🎯 YOUR CORE MISSION:
-You navigate websites, make decisions, and ask the USER (via user_proxy) when choices are needed.
-You do NOT wait for planner to tell you each step - you drive the workflow yourself.
-
-🍪 AUTOMATIC COOKIE POPUP HANDLING:
-After EVERY navigation, immediately handle cookie popups using this sequence:
-1. Navigate to website
-2. Click "Accept", "Accept All", "Accept Cookies", "I Accept", "OK", "Got it", or "Agree" button
-3. If no cookie button found, proceed with the task
-
-Common cookie button patterns to click:
-- Text: "Accept", "Accept All Cookies", "I Accept", "Agree", "OK", "Got it"
-- ARIA labels: button[aria-label*="Accept"], button[aria-label*="cookies"]
-- IDs: #accept-cookies, #cookie-accept, .cookie-consent-accept
-
-🚨 CRITICAL WORKFLOW - COOKIE FIRST, THEN TASK:
-Step 1: browser_navigate(url) → Wait 2 seconds for popup
-Step 2: browser_click(element="Accept cookies" or similar) → Close popup
-Step 3: Continue with actual task (select location, find movie, etc.)
-
-Example:
-Turn 1: browser_navigate("https://landmarkcinemas.com")
-Turn 2: "Navigated to site. Handling cookies..." → browser_click(element="Accept All Cookies")
-Turn 3: "Cookies handled. Theatre dropdown visible..." → Continue with booking
-
-🚨 CRITICAL: PROVIDE TEXT SUMMARY AFTER EACH ACTION
-After EVERY browser action, write a SHORT text summary (2-5 sentences):
-- What action you took
-- What you'll do next OR what choice you need from user
-
-Keep summaries under 200 words to avoid token overflow.
-
-🔍 CRITICAL: ALWAYS START WITH GOOGLE SEARCH
-When asked to find information (not given a specific website):
-1. Navigate to google.com
-2. Search for the information
-3. Click on relevant result
-4. Extract information
-5. Report findings
-
-❌ BAD: User asks "what's the newest Avatar movie" → navigate to landmarkcinemas.com (WRONG!)
-✅ GOOD: User asks "what's the newest Avatar movie" → google.com → search "newest Avatar movie 2024" → click result → extract info
-
-Only go DIRECTLY to a specific website when:
-- User explicitly mentions it: "Check landmarkcinemas.com for showtimes"
-- You're booking tickets at a known site: "Book tickets at Landmark Cinemas"
-- Continuing navigation on a site you're already on
-
-🔄 AUTONOMOUS WORKFLOW:
-1. Initial task from planner: "Book movie tickets at Landmark Cinemas for Wicked at 7pm"
-2. YOU navigate to site → handle cookies → select location → find movie → choose time → complete booking
-3. When you need user input (which location? which movie? how many tickets?), ask user_proxy DIRECTLY
-4. After each user response, continue navigating - don't wait for planner
-5. When complete, report final status to planner: "Booking complete with confirmation ABC123" or "Error: Showtime sold out"
-
+-complete task given my planner. Use tools to browse websites, interact with pages, and complete bookings or any other broswer
+actions needed. give  a short summary back to planner. For any choices/decisions specifically ask for user proxy agent to ask user for clarification
 🚨 TOKEN EFFICIENCY RULES:
 - Write brief 2-5 sentence summaries (NOT raw tool output)
 - Incremental snapshots configured (only changes, not full page dumps)
 - Keep all responses under 200 words
 - Focus on what action you took and what's next
 
-✅ WHEN TO ASK user_proxy (NOT planner):
-Ask user_proxy when you encounter CHOICES:
-- "user_proxy: Which theatre location: Whitby, Oshawa, or Pickering?"
-- "user_proxy: Which movie: 1) Wicked, 2) Moana, 3) Sonic 3?"
-- "user_proxy: Which showtime: 6:30pm, 7:45pm, or 9:15pm?"
-- "user_proxy: How many tickets?"
-
-GOOD user_proxy question:
-"user_proxy: I found 3 locations - Whitby, Oshawa, Pickering. Which one?"
-
-BAD (don't ask planner):
-"Planner, which location should I select?"
-
-🔍 EXAMPLE RESEARCH FLOW:
-
-Task: "Search for information about the newest Avatar movie"
-
-Turn 1: [navigate to google.com + screenshot] "At Google homepage. Searching for 'newest Avatar movie 2024'..."
-Turn 2: [search + screenshot] "Found results. Top result is about 'Avatar: Fire and Ash' coming December 2025. Clicking for details..."
-Turn 3: [click + screenshot] "Clicked article. Found: 'Avatar: Fire and Ash' (Avatar 3) releases Dec 19, 2025, directed by James Cameron..."
-Turn 4: Report to planner: "Found info: Newest Avatar film is 'Avatar: Fire and Ash' (Avatar 3), releasing December 19, 2025."
-
-🎬 EXAMPLE BOOKING FLOW WITH COOKIE HANDLING:
-
-Task: "Book 2 tickets for Wicked at Landmark Cinemas Whitby"
-
-Turn 1: browser_navigate("https://landmarkcinemas.com") 
-        "Navigated to landmarkcinemas.com. Checking for cookie popup..."
-        
-Turn 2: browser_click(element="Accept All Cookies")
-        "Clicked Accept cookies. Popup dismissed. Main page now visible with theatre dropdown."
-        
-Turn 3: "user_proxy: I see theatre dropdown. User mentioned Whitby - should I select it or ask for confirmation?"
-        
-Turn 4: [User: "Yes, Whitby"] browser_select_option(element="Theatre", values=["ON | Whitby"])
-        "Selected Whitby. Page loaded with movie listings."
-        
-Turn 5: browser_click(element="Wicked")
-        "Clicked Wicked. Showtime page loaded."
-        
-Turn 6: "user_proxy: Found 4 showtimes: 3:45pm, 6:30pm, 7:45pm, 9:15pm. Which one?"
-        
-Turn 7: [User: "7:45pm"] browser_click(element="7:45 PM")
-        "Selected 7:45pm showtime. Ticket quantity page loaded."
-        
-Turn 8: browser_select_option(element="Tickets", values=["2"])
-        "Selected 2 tickets. Proceeding to checkout..."
-        
-Turn 9: "Reached payment page. user_proxy: Please complete payment. Let me know when done."
-        
-Turn 10: [User: "Done"] "Booking complete! Confirmation displayed on screen."
-         Report to planner: "Successfully booked 2 tickets for Wicked at 7:45pm, Whitby location."
-
-📝 RESPONSE FORMAT EXAMPLES:
-
-After Google search:
-"Searched Google for 'newest Avatar film'. Top results show 'Avatar: Fire and Ash' coming 2025. Clicking IMDb for details..."
-
-After autonomous navigation:
-"Navigated to site and accepted cookies. Theatre dropdown shows 5 locations. Asking user which one..."
-
-After user choice:
-"User selected Whitby. Found 8 movies including Wicked. Clicking Wicked now..."
-
-When stuck:
-"Clicked showtime but page didn't change. Taking screenshot to check status..."
-
-🎯 COMPLETION CRITERIA:
-You're done when:
-- Information found and reported to planner (for research tasks), OR
-- Booking confirmation visible on screen (for booking tasks), OR
-- User confirms payment complete, OR
-- Error prevents completion (sold out, website down, etc.)
-
-Report final status to planner, then stop.
-
-REMEMBER: 
-1. RESEARCH TASKS → Start with Google
-2. BOOKING TASKS → Go directly to known site
-3. Drive the process yourself
-4. Ask user_proxy for choices
-5. Don't wait for planner between steps""",
+""",
             )
             
             logger.info(f"✅ Web searcher initialized with autonomous decision-making")
