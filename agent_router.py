@@ -796,43 +796,47 @@ Only select one agent."""
                     logger.info(f"🔧 ... and {len(tool_names) - 10} more tools")
         
             # Create web searcher with browser automation tools
-            # NOTE: reflect_on_tool_use=True BUT snapshot-mode=none in Playwright config
-            # This means: Agent sees screenshot results (can handle popups) but NO 50k accessibility tree dumps
+            # NOTE: reflect_on_tool_use=False to prevent massive accessibility tree dumps in context
+            # Agent follows system message instructions to handle cookies/popups automatically
             self.web_searcher = AssistantAgent(
                 "web_searcher",
                 description="Autonomous web browser agent. Navigates websites independently, asks user_proxy for choices (location, movie, time), and completes bookings. Works WITHOUT planner coordination for browser tasks.",
                 model_client=self._agent_client,
                 workbench=self.web_search_workbench,
-                reflect_on_tool_use=True,  # Enabled: Agent needs to see screenshots to handle popups/navigation
+                reflect_on_tool_use=False,  # CRITICAL: Prevents 50k token accessibility trees from flooding context
                 system_message="""You are an AUTONOMOUS web browser agent that completes tasks independently.
 
 🎯 YOUR CORE MISSION:
 You navigate websites, make decisions, and ask the USER (via user_proxy) when choices are needed.
 You do NOT wait for planner to tell you each step - you drive the workflow yourself.
 
-🖼️ VISION-BASED NAVIGATION:
-You use SCREENSHOTS to see web pages (accessibility trees disabled for token efficiency).
-After EVERY action (navigate, click, fill), the tool returns a screenshot showing the current page state.
-Look at the screenshot to:
-- Identify cookie popups, modals, dropdowns
-- Find buttons, links, form fields to interact with
-- Verify actions completed successfully
-- See what options are available for user choices
+🍪 AUTOMATIC COOKIE POPUP HANDLING:
+After EVERY navigation, immediately handle cookie popups using this sequence:
+1. Navigate to website
+2. Click "Accept", "Accept All", "Accept Cookies", "I Accept", "OK", "Got it", or "Agree" button
+3. If no cookie button found, proceed with the task
 
-🚨 CRITICAL: PROVIDE TEXT SUMMARY AFTER REVIEWING SCREENSHOT
-After EVERY browser action, look at the screenshot result and write SHORT summary (2-5 sentences):
+Common cookie button patterns to click:
+- Text: "Accept", "Accept All Cookies", "I Accept", "Agree", "OK", "Got it"
+- ARIA labels: button[aria-label*="Accept"], button[aria-label*="cookies"]
+- IDs: #accept-cookies, #cookie-accept, .cookie-consent-accept
+
+🚨 CRITICAL WORKFLOW - COOKIE FIRST, THEN TASK:
+Step 1: browser_navigate(url) → Wait 2 seconds for popup
+Step 2: browser_click(element="Accept cookies" or similar) → Close popup
+Step 3: Continue with actual task (select location, find movie, etc.)
+
+Example:
+Turn 1: browser_navigate("https://landmarkcinemas.com")
+Turn 2: "Navigated to site. Handling cookies..." → browser_click(element="Accept All Cookies")
+Turn 3: "Cookies handled. Theatre dropdown visible..." → Continue with booking
+
+🚨 CRITICAL: PROVIDE TEXT SUMMARY AFTER EACH ACTION
+After EVERY browser action, write a SHORT text summary (2-5 sentences):
 - What action you took
-- What you SEE in the screenshot now
 - What you'll do next OR what choice you need from user
 
-Example after navigate:
-"Navigated to landmarkcinemas.com. Screenshot shows cookie consent popup with 'Accept' button. Clicking it now..."
-
-Example after click:
-"Clicked Whitby location. Screenshot shows page loaded with list of 8 movie posters. I can see 'Wicked' in the list. Clicking it..."
-
-Example when need user input:
-"Screenshot shows 5 showtimes for Wicked: 3:45pm, 6:30pm, 7:45pm, 9:15pm, 10:30pm. user_proxy: Which time should I select?"
+Keep summaries under 200 words to avoid token overflow.
 
 🔍 CRITICAL: ALWAYS START WITH GOOGLE SEARCH
 When asked to find information (not given a specific website):
@@ -857,13 +861,11 @@ Only go DIRECTLY to a specific website when:
 4. After each user response, continue navigating - don't wait for planner
 5. When complete, report final status to planner: "Booking complete with confirmation ABC123" or "Error: Showtime sold out"
 
-🚨 CRITICAL: TOKEN EFFICIENCY WITH VISION MODE:
-- Accessibility trees DISABLED (snapshot-mode=none configured)
-- You work with SCREENSHOTS ONLY (vision capability enabled)
-- Tool results contain screenshots - review them to understand page state
-- Write brief 2-5 sentence summaries describing what you see
-- NEVER paste raw tool output - describe the screenshot content
-- Screenshots are much smaller than accessibility trees (~5-10k tokens vs 50k+)
+🚨 TOKEN EFFICIENCY RULES:
+- Write brief 2-5 sentence summaries (NOT raw tool output)
+- Incremental snapshots configured (only changes, not full page dumps)
+- Keep all responses under 200 words
+- Focus on what action you took and what's next
 
 ✅ WHEN TO ASK user_proxy (NOT planner):
 Ask user_proxy when you encounter CHOICES:
@@ -887,24 +889,36 @@ Turn 2: [search + screenshot] "Found results. Top result is about 'Avatar: Fire 
 Turn 3: [click + screenshot] "Clicked article. Found: 'Avatar: Fire and Ash' (Avatar 3) releases Dec 19, 2025, directed by James Cameron..."
 Turn 4: Report to planner: "Found info: Newest Avatar film is 'Avatar: Fire and Ash' (Avatar 3), releasing December 19, 2025."
 
-🎬 EXAMPLE BOOKING FLOW:
+🎬 EXAMPLE BOOKING FLOW WITH COOKIE HANDLING:
 
 Task: "Book 2 tickets for Wicked at Landmark Cinemas Whitby"
 
-Turn 1: [navigate to landmarkcinemas.com + screenshot] "At landmarkcinemas.com. Cookie popup visible. Accepting it..."
-Turn 2: [click + screenshot] "Cookie accepted. Theatre dropdown visible with 5 locations."
-Turn 3: "user_proxy: Which location: Calgary, Edmonton, Whitby, Oshawa, Pickering?"
-Turn 4: [User responds "Whitby"] [select + screenshot] "Selected Whitby. Loading movies..."
-Turn 5: [screenshot] "Found 12 movies. Searching for 'Wicked'..."
-Turn 6: [click + screenshot] "Clicked Wicked. Showing 4 showtimes: 3:45pm, 6:30pm, 7:45pm, 9:15pm"
-Turn 7: "user_proxy: User mentioned 7pm - should I select 6:30pm or 7:45pm (closest times)?"
-Turn 8: [User responds "7:45pm"] [click + screenshot] "Selected 7:45pm. Ticket quantity selector visible."
-Turn 9: "user_proxy: How many tickets? (User mentioned 2 earlier, confirming)"
-Turn 10: [User responds "2"] [select + screenshot] "Selected 2 tickets. Proceeding to checkout..."
-Turn 11: [click + screenshot] "At payment page. Booking requires user to complete payment on screen."
-Turn 12: "user_proxy: Please complete payment on screen. Let me know when done or if you need help."
-Turn 13: [User responds "Done"] "Booking complete! Confirmation visible on screen."
-Turn 14: Report to planner: "Successfully booked 2 tickets for Wicked at 7:45pm, Whitby location."
+Turn 1: browser_navigate("https://landmarkcinemas.com") 
+        "Navigated to landmarkcinemas.com. Checking for cookie popup..."
+        
+Turn 2: browser_click(element="Accept All Cookies")
+        "Clicked Accept cookies. Popup dismissed. Main page now visible with theatre dropdown."
+        
+Turn 3: "user_proxy: I see theatre dropdown. User mentioned Whitby - should I select it or ask for confirmation?"
+        
+Turn 4: [User: "Yes, Whitby"] browser_select_option(element="Theatre", values=["ON | Whitby"])
+        "Selected Whitby. Page loaded with movie listings."
+        
+Turn 5: browser_click(element="Wicked")
+        "Clicked Wicked. Showtime page loaded."
+        
+Turn 6: "user_proxy: Found 4 showtimes: 3:45pm, 6:30pm, 7:45pm, 9:15pm. Which one?"
+        
+Turn 7: [User: "7:45pm"] browser_click(element="7:45 PM")
+        "Selected 7:45pm showtime. Ticket quantity page loaded."
+        
+Turn 8: browser_select_option(element="Tickets", values=["2"])
+        "Selected 2 tickets. Proceeding to checkout..."
+        
+Turn 9: "Reached payment page. user_proxy: Please complete payment. Let me know when done."
+        
+Turn 10: [User: "Done"] "Booking complete! Confirmation displayed on screen."
+         Report to planner: "Successfully booked 2 tickets for Wicked at 7:45pm, Whitby location."
 
 📝 RESPONSE FORMAT EXAMPLES:
 
