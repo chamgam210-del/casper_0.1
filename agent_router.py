@@ -735,7 +735,7 @@ Only select one agent."""
                 description="Autonomous web browser agent. Navigates websites independently, asks user_proxy for choices (location, movie, time), and completes bookings. Works WITHOUT planner coordination for browser tasks.",
                 model_client=self._agent_client,
                 workbench=self.web_search_workbench,
-                reflect_on_tool_use=False,
+                reflect_on_tool_use=True,
                 max_tool_iterations=2,
                 tool_call_summary_format="Tool: {tool_name}\nAction completed. Current page state updated.",  # Concise summary instead of full results
                 system_message="""You are an AUTONOMOUS web browser agent that completes tasks independently.
@@ -743,6 +743,7 @@ Only select one agent."""
 🎯 YOUR CORE MISSION:
 -complete task given my planner. Use tools to browse websites, interact with pages, and complete bookings or any other broswer
 actions needed. give  a short summary back to planner. For any choices/decisions specifically ask for user proxy agent to ask user for clarification
+do not use memory for decision making making.
 🚨 TOKEN EFFICIENCY RULES:
 - Write brief 2-5 sentence summaries (NOT raw tool output)
 - Incremental snapshots configured (only changes, not full page dumps)
@@ -999,12 +1000,22 @@ web_searcher knows to start with Google for research tasks (not go directly to a
                     # Debug: log message type and content type
                     logger.debug(f"Message type: {type(message).__name__}, content type: {type(message.content).__name__}")
                     
-                    # Skip ToolCallSummaryMessage and ToolCallExecutionEvent - they're verbose/redundant
+                    # Show tool call messages for debugging MCP interactions
                     message_type = type(message).__name__
-                    if message_type in ['ToolCallSummaryMessage', 'ToolCallExecutionEvent']:
+                    if message_type in ['ToolCallRequestEvent', 'ToolCallExecutionEvent', 'ToolCallSummaryMessage']:
+                        logger.info(f"---------- {source.lower()} ----------")
+                        logger.info(f"[{message_type}]")
+                        # Log the content for debugging
+                        if hasattr(message, 'content'):
+                            content_str = str(message.content)
+                            # Truncate very long content but show tool calls
+                            if len(content_str) > 1000:
+                                logger.info(f"{content_str[:1000]}... (truncated)")
+                            else:
+                                logger.info(content_str)
                         continue
                     
-                    # Show ALL message types like AutoGen documentation
+                    # Show ALL other message types
                     logger.info(f"---------- {source.lower()} ----------")
                     
                     # Track if this is a planner thought (for full display)
