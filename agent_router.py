@@ -554,10 +554,7 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             logger.debug(f"🎯 user_proxy responded, letting model select next agent")
             return None
         
-        # After doer_executor completes, return to planner
-        if last_speaker == 'doer_executor':
-            logger.debug(f"🎯 doer_executor completed, selecting planner for coordination")
-            return "planner"
+        # (doer_executor removed from team)
         
         # For all other cases, use model-based selection
         return None
@@ -580,7 +577,6 @@ Your job is to ochestrate tasks to the right specialists. After each specialist 
 but mention it as backround context.
 Your team members are:
     web_searcher: AUTONOMOUS browser agent - navigates websites independently and asks user_proxy for choices
-    doer_executor: Performs API calls and file operations ONLY (NOT browser tasks)
     synthesizer: Creates final conversational responses
     critic_verifier: Performs quality checks
     user_proxy: Gets user input when needed (used BY web_searcher for browser choices)
@@ -603,25 +599,8 @@ WORKFLOW:
         # NOTE: web_searcher should be initialized BEFORE this function is called (in initialize())
         # It will be created by _initialize_web_searcher() with MCP workbench
         
-        # Doer Executor - API and file operations (NOT browser automation)
-        self.doer_executor = AssistantAgent(
-            "doer_executor",
-            description="API and file operations specialist ONLY. Does NOT handle websites, web browsers, or online bookings. For ANY website task (including ticket booking), use web_searcher instead.",
-            model_client=self._agent_client, 
-            tools=[api_operations_mcp, file_operations_mcp],
-            system_message="""You are an execution agent for API calls and file operations.
-
-You handle:
-- API calls (weather, calendar, etc.)
-- File operations (read, write, create)
-- System operations
-
-You do NOT handle:
-- Browser navigation (that's web_searcher's job)
-- Web page interactions (that's web_searcher's job)
-
-Perform the requested operation and report results back.""",
-        )
+        # Doer Executor - REMOVED from team (web_searcher handles all browser tasks)
+        # self.doer_executor = AssistantAgent(...)
         
         self.synthesizer = AssistantAgent(
             "synthesizer",
@@ -685,7 +664,7 @@ If issues found: Report specific problems (planner will be selected to address t
         combined_termination = text_termination | max_turns_termination
         
         # Build participants list - include web_searcher if it exists (initialized before this)
-        participants = [self.planner, self.doer_executor, 
+        participants = [self.planner, 
                        self.synthesizer, self.critic_verifier, self.user_proxy]
         
         if hasattr(self, 'web_searcher') and self.web_searcher:
@@ -1000,18 +979,11 @@ web_searcher knows to start with Google for research tasks (not go directly to a
             final_answer = None
             last_readable_message = None  # Track last non-handoff message for user_proxy context
             start_time = asyncio.get_event_loop().time()
-            timeout_seconds = 300.0  # 5 minutes for complex multi-step browser workflows
+            # No timeout - let complex workflows complete naturally
             
             try:
-                # Stream the team execution with manual timeout checking
+                # Stream the team execution
                 async for message in self.planner_team.run_stream(task=enhanced_task):
-                    # Check timeout
-                    elapsed = asyncio.get_event_loop().time() - start_time
-                    if elapsed > timeout_seconds:
-                        logger.error(f"⏱️ Task timed out after {timeout_seconds}s")
-                        if self.planner_result_callback:
-                            await self.planner_result_callback("I'm sorry, that's taking too long. Please try again.")
-                        return
                     
                     message_count += 1
                     source = getattr(message, 'source', 'unknown').upper()
@@ -1496,7 +1468,12 @@ web_searcher knows to start with Google for research tasks (not go directly to a
         """
         # Use the last planner message as context instead of generic prompt
         # This gives us the actual question (e.g., "Which showtime works for you?")
+        # Don't add "Enter your response:" - just use the actual question for TTS
         actual_question = self.last_planner_question if self.last_planner_question else prompt
+        
+        # Remove generic prompts like "Enter your response:" for better TTS output
+        if actual_question == "Enter your response: ":
+            actual_question = self.last_planner_question if self.last_planner_question else "Please provide your input."
         
         logger.info(f"❓ Asking user: {actual_question[:100]}..." if len(actual_question) > 100 else f"❓ Asking user: {actual_question}")
         
