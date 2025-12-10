@@ -729,12 +729,15 @@ Only select one agent."""
             # Create web searcher with browser automation tools
             # NOTE: reflect_on_tool_use=False to prevent massive accessibility tree dumps in context
             # Agent follows system message instructions to handle cookies/popups automatically
+            # tool_call_summary_format provides concise summaries when reflect_on_tool_use=False
             self.web_searcher = AssistantAgent(
                 "web_searcher",
                 description="Autonomous web browser agent. Navigates websites independently, asks user_proxy for choices (location, movie, time), and completes bookings. Works WITHOUT planner coordination for browser tasks.",
                 model_client=self._agent_client,
                 workbench=self.web_search_workbench,
-                reflect_on_tool_use=False,  # CRITICAL: Prevents 50k token accessibility trees from flooding context
+                reflect_on_tool_use=False,
+                max_tool_iterations=2,
+                tool_call_summary_format="Tool: {tool_name}\nAction completed. Current page state updated.",  # Concise summary instead of full results
                 system_message="""You are an AUTONOMOUS web browser agent that completes tasks independently.
 
 🎯 YOUR CORE MISSION:
