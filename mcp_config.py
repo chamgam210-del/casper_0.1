@@ -33,7 +33,7 @@ def get_playwright_params() -> StdioServerParams:
     # Comprehensive Playwright configuration
     args.extend([
         # Core capabilities
-        "--caps", "vision,pdf",           # Enable vision (screenshots/coordinates) and PDF generation
+        "--caps", "pdf",                  # Enable PDF generation (vision disabled for token efficiency)
         
         # Browser window and display
         "--viewport-size", "1920x1080",   # Full desktop viewport to see more content
