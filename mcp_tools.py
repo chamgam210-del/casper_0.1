@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 
 from autogen_ext.tools.mcp import McpWorkbench
 
-from mcp_config import get_playwright_params, FETCH_PARAMS
+from mcp_config import get_playwright_params, FETCH_PARAMS, TIME_PARAMS
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +29,7 @@ class CasperMCPTools:
     def __init__(self):
         self._browser_workbench: Optional[McpWorkbench] = None
         self._fetch_workbench: Optional[McpWorkbench] = None
+        self._time_workbench: Optional[McpWorkbench] = None
     
     # ------------------------------------------------------------------------
     # Browser Automation (Playwright)
@@ -120,6 +121,55 @@ class CasperMCPTools:
         except Exception as e:
             logger.error(f"❌ Failed to initialize fetch workbench: {e}")
             raise
+    
+    # ------------------------------------------------------------------------
+    # Time and Timezone Tools
+    # ------------------------------------------------------------------------
+    
+    @asynccontextmanager
+    async def time_workbench(self):
+        """
+        Context manager for time and timezone conversion workbench.
+        
+        Provides current time and timezone conversion capabilities.
+        Useful for agents that need to be aware of current date/time.
+        
+        Returns:
+            McpWorkbench: Workbench with time tools
+        """
+        logger.info("🕐 Initializing time workbench...")
+        
+        try:
+            async with McpWorkbench(server_params=TIME_PARAMS) as workbench:
+                tools = await workbench.list_tools()
+                
+                logger.info(f"✅ Time workbench ready with {len(tools)} tools")
+                logger.debug(f"Available tools: {[t['name'] for t in tools]}")
+                
+                yield workbench
+                
+        except Exception as e:
+            logger.error(f"❌ Failed to initialize time workbench: {e}")
+            raise
+    
+    async def create_time_workbench(self) -> McpWorkbench:
+        """
+        Create time workbench (standalone, needs manual start/stop).
+        
+        Returns:
+            McpWorkbench: Time tools workbench (not started)
+        """
+        logger.info("🕐 Creating time workbench...")
+        
+        try:
+            workbench = McpWorkbench(server_params=TIME_PARAMS)
+            
+            logger.info("✅ Time workbench created (not started)")
+            return workbench
+            
+        except Exception as e:
+            logger.error(f"❌ Failed to create time workbench: {e}")
+            raise
 
 # ============================================================================
 # Convenience Functions
@@ -139,6 +189,26 @@ async def create_web_search_workbench() -> McpWorkbench:
     workbench = await tools_manager.create_browser_workbench()
     
     logger.info("🔍 Web search workbench created")
+    return workbench
+
+async def create_time_workbench() -> McpWorkbench:
+    """
+    Create a workbench for time and timezone operations.
+    
+    Provides tools:
+    - get_current_time: Get current time in any timezone
+    - convert_time: Convert time between timezones
+    
+    Returns a time workbench that needs to be started with 
+    workbench.start() and stopped with workbench.stop().
+    
+    Returns:
+        McpWorkbench: Time MCP workbench (not started)
+    """
+    tools_manager = CasperMCPTools()
+    workbench = await tools_manager.create_time_workbench()
+    
+    logger.info("🕐 Time workbench created")
     return workbench
 
 # ============================================================================

@@ -33,7 +33,7 @@ from memory_service import get_memory_service
 from memory_consolidation import MemoryConsolidator
 
 # MCP workbench for web search
-from mcp_tools import create_web_search_workbench
+from mcp_tools import create_web_search_workbench, create_time_workbench
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -122,9 +122,9 @@ class AgentRouter:
             timeout=120.0  # 2 minute timeout for complex agent tasks with browser automation
         )
         
-        # Initialize agents
+        # Initialize agents (sync setup only)
         self._setup_router_agent()
-        self._setup_direct_answer_agent()
+        # NOTE: direct_answer setup moved to initialize() for async workbench initialization
         # NOTE: Planner team setup moved to initialize() to include web_searcher
         
         # Initialize Mem0 memory system
@@ -171,7 +171,17 @@ class AgentRouter:
     
     async def initialize(self):
         """Initialize all async components - call this after creating router."""
-        # ✨ Initialize web searcher with MCP tools (async) FIRST
+        # ✨ Initialize direct answer agent with time tools
+        logger.info("🔧 Initializing direct_answer agent...")
+        
+        try:
+            await self._setup_direct_answer_agent()
+        except Exception as e:
+            logger.error(f"ERROR in _setup_direct_answer_agent: {e}", exc_info=True)
+        
+        logger.info(f"🔧 direct_answer initialized: {hasattr(self, 'direct_answer') and self.direct_answer is not None}")
+        
+        # ✨ Initialize web searcher with MCP tools (async)
         logger.info("🔧 Initializing web_searcher...")
         
         try:
@@ -485,28 +495,64 @@ Examples of PLANNER:
 Only respond with "DIRECT" or "PLANNER" - nothing else."""
         )
     
-    def _setup_direct_answer_agent(self):
-        """Set up the direct answer agent for simple queries."""
+    async def _setup_direct_answer_agent(self):
+        """Set up the direct answer agent with time awareness for simple queries."""
         # Prepare memory list - only add if memory was initialized successfully
         memory_list = [self.memory] if hasattr(self, 'memory') and self.memory else []
+        
+        # Create and start time workbench for direct answer agent
+        try:
+            logger.info("🕐 Setting up time workbench for direct_answer agent...")
+            self.direct_answer_time_workbench = await create_time_workbench()
+            await self.direct_answer_time_workbench.start()
+            
+            time_tools = await self.direct_answer_time_workbench.list_tools()
+            logger.info(f"✅ Direct answer agent time workbench ready with {len(time_tools)} tools")
+            
+            workbench_list = [self.direct_answer_time_workbench]
+        except Exception as e:
+            logger.warning(f"⚠️ Could not initialize time workbench for direct_answer: {e}")
+            workbench_list = None
         
         self.direct_answer = AssistantAgent(
             "direct_answer",
             model_client=self._agent_client,
             memory=memory_list,
-            system_message="""You are Casper, a concise, natural, helpful voice assistant.
-            You handle direct questions and casual conversation.
-            
-            Guidelines:
-            - Keep responses 2-3 sentences unless asked for more detail
-            - Be friendly, natural, and conversational
-            - For speaker diarization: transcripts may include [Speaker S1]/[Speaker S2]
-            - Address speakers clearly when multiple people are present
-            - No complex analysis or multi-step planning - keep it simple and direct
-            - Use context from previous conversations when relevant
-            
-            You are great at: greetings, simple questions, casual chat, basic information."""
+            workbench=workbench_list,
+            system_message=f"""You are Casper, a concise, natural, helpful voice assistant.
+You handle direct questions and casual conversation.
+
+**Current date: {datetime.now().strftime('%B %d, %Y')}**
+
+**Your Capabilities:**
+- Answer questions using your knowledge
+- Check current time and date (use get_current_time tool when needed)
+- Handle casual conversation naturally
+- Remember context from previous conversations
+
+**Time Tools Available:**
+- get_current_time(timezone): Get current date/time in any timezone
+- convert_time(source_tz, time, target_tz): Convert between timezones
+
+**When to use time tools:**
+- User asks "What's today?" or "What's the date?" → Use get_current_time
+- User asks "What time is it?" → Use get_current_time
+- User asks "What time is it in [city]?" → Use get_current_time with timezone
+- For timezone conversions → Use convert_time
+
+**Guidelines:**
+- Keep responses 2-3 sentences unless asked for more detail
+- Use time tools when date/time questions come up
+- Be friendly, natural, and conversational
+- For speaker diarization: transcripts may include [Speaker S1]/[Speaker S2]
+- Address speakers clearly when multiple people are present
+- No complex analysis or multi-step planning - keep it simple and direct
+- Use context from previous conversations when relevant
+
+You are great at: greetings, simple questions, casual chat, basic information, current date/time."""
         )
+        
+        logger.info("✅ Direct answer agent configured with time awareness")
     
     # Custom selector removed - Magentic-One orchestrator handles agent coordination
     
@@ -572,36 +618,52 @@ Make it sound natural, as if you're explaining to a friend."""
     async def _initialize_web_searcher(self):
         """Initialize web searcher agent with Playwright MCP workbench (async)."""
         try:
-            logger.info("🌐 Initializing web searcher with Playwright MCP workbench...")
+            logger.info("🌐 Initializing web searcher with Playwright + Time MCP workbenches...")
             
-            # Create the MCP workbench for browser automation
+            # Create the browser workbench for web automation
             logger.info("🌐 Creating browser workbench...")
             self.web_search_workbench = await create_web_search_workbench()
             
-            # Start the workbench session
-            logger.info("🌐 Starting workbench session...")
+            # Create the time workbench for date/time awareness
+            logger.info("🕐 Creating time workbench...")
+            self.time_workbench = await create_time_workbench()
+            
+            # Start both workbenches
+            logger.info("🌐 Starting workbench sessions...")
             await self.web_search_workbench.start()
+            await self.time_workbench.start()
             
-            # List available tools
-            tools = await self.web_search_workbench.list_tools()
-            logger.info(f"🌐 Workbench started with {len(tools)} tools")
+            # List available tools from both workbenches
+            browser_tools = await self.web_search_workbench.list_tools()
+            time_tools = await self.time_workbench.list_tools()
+            total_tools = len(browser_tools) + len(time_tools)
             
-            if not tools:
-                logger.warning("⚠️ No tools available from workbench - web searcher will be limited")
+            logger.info(f"🌐 Browser workbench: {len(browser_tools)} tools")
+            logger.info(f"🕐 Time workbench: {len(time_tools)} tools")
+            logger.info(f"🔧 Total tools available: {total_tools}")
+            
+            if not browser_tools:
+                logger.warning("⚠️ No browser tools available - web searcher will be limited")
             else:
-                tool_names = [t.get('name', str(t)) for t in tools]
-                logger.info(f"🔧 Available Playwright tools: {', '.join(tool_names[:10])}")
+                tool_names = [t.get('name', str(t)) for t in browser_tools]
+                logger.info(f"🔧 Browser tools: {', '.join(tool_names[:10])}")
                 if len(tool_names) > 10:
-                    logger.info(f"🔧 ... and {len(tool_names) - 10} more tools")
+                    logger.info(f"🔧 ... and {len(tool_names) - 10} more browser tools")
             
-            # Create web searcher with CLEAR description of capabilities
+            if time_tools:
+                time_tool_names = [t.get('name', str(t)) for t in time_tools]
+                logger.info(f"🕐 Time tools: {', '.join(time_tool_names)}")
+            
+            # Create web searcher with BOTH workbenches
             self.web_searcher = AssistantAgent(
                 "web_searcher",
-                description="Web research agent. Can search Google, navigate websites, click links, read content, and extract information. Use for ANY task requiring web research, news, or online information gathering.",
+                description="Web research specialist. Can search Google, navigate websites, click links, read content, extract information, and check current date/time. Use for ANY task requiring web research, news, or online information gathering. Works autonomously - does NOT need user input.",
                 model_client=self._agent_client,
-                workbench=self.web_search_workbench,
+                workbench=[self.web_search_workbench, self.time_workbench],  # Multiple workbenches
                 reflect_on_tool_use=False,
-                system_message="""You are a web browser agent that autonomously completes research tasks.
+                system_message=f"""You are a web browser agent that autonomously completes research tasks.
+
+**IMPORTANT: Current date is {datetime.now().strftime('%B %d, %Y')}. When users ask for 'latest', 'recent', or 'current' news, search for content from 2024-2025, NOT old dates like 2023.**
 
 **Your Capabilities:**
 - Navigate to any website
@@ -609,11 +671,44 @@ Make it sound natural, as if you're explaining to a friend."""
 - Click on links and buttons
 - Read and extract information
 - Handle popups (click Accept/Agree buttons)
+- Check current time and date (use get_current_time tool)
+- Convert between timezones (use convert_time tool)
 
-"""
+**Time Tools Usage:**
+- When user asks for "latest" or "recent" news → Use get_current_time to verify today's date
+- When searching news → Always prefer 2024-2025 date ranges
+- For timezone-specific queries → Use get_current_time with timezone parameter
+- For international news → Use convert_time to understand local time context
+
+**How You Work:**
+1. Receive research task from Orchestrator
+2. If date-related, use get_current_time first to know exact date
+3. Complete the ENTIRE task autonomously
+4. Report findings back
+
+**When Orchestrator says:**
+- "Search for X" → Go to Google, search, click results, extract info
+- "Find latest news about Y" → Use get_current_time, search Google News for Y from 2024-2025, read articles
+- "Look up information on Z" → Navigate to appropriate site, extract data
+
+**Error Recovery:**
+- Click timeout → Try different link or use direct URL navigation  
+- Invalid refs → Call browser_snapshot to refresh, then retry
+- Cookie popups → Click Accept/Agree/OK buttons
+- Site won't load → Try alternative news sources
+- After 2 failed attempts → Report what you found so far
+
+**Important:**
+- Work autonomously - complete the ENTIRE research task
+- Do NOT ask user for input - you have all the tools you need
+- Use time tools to ensure date accuracy
+- Report findings in simple, clear language
+- Example: "I searched Google News for Sri Lanka. Found: [3-5 key headlines with brief summaries]. Status: complete."
+
+You are FULLY AUTONOMOUS. Complete tasks without asking for help."""
             )
             
-            logger.info(f"✅ Web searcher initialized with autonomous research capabilities")
+            logger.info(f"✅ Web searcher initialized with {total_tools} tools (browser + time)")
             
         except Exception as e:
             logger.error(f"❌ Failed to initialize web searcher: {e}", exc_info=True)
@@ -819,6 +914,18 @@ Response:"""
         """Run the planner team in background without blocking user interaction."""
         logger.info(f"🚀 Background task: {user_input}")
         
+        # Check if team is already running
+        if hasattr(self, '_planner_team_running') and self._planner_team_running:
+            logger.warning("⚠️ Planner team already running, queueing or rejecting new request")
+            if self.planner_result_callback:
+                await self.planner_result_callback("I'm still working on the previous task. Please wait for it to complete.")
+            # Clean up task
+            if task_id and task_id in self.active_tasks:
+                del self.active_tasks[task_id]
+            return
+        
+        self._planner_team_running = True
+        
         # Add to conversation buffer
         self.conversation_buffer.append({"role": "user", "content": user_input})
         
@@ -862,25 +969,31 @@ Response:"""
                     if source.lower() == "magenticoneorchestrator" and message_type == "TextMessage":
                         content_text = message.content if isinstance(message.content, str) else str(message.content)
                         
-                        # Look for sentences ending with question marks
-                        import re
-                        questions = re.findall(r'[^.!?]*\?[^.!?]*(?:[.!?]|$)', content_text)
-                        
-                        if questions:
-                            # Get the last question (most relevant)
-                            question = questions[-1].strip()
-                            # Clean up common prefixes
-                            question = re.sub(r'^(Please |Could you |Can you |Would you )', '', question, flags=re.IGNORECASE)
-                            self.last_planner_question = question
-                            logger.debug(f"📝 Extracted question from Orchestrator: {question}")
-                        elif "provide" in content_text.lower() or "confirm" in content_text.lower():
-                            # It's a request even without a question mark - extract the main sentence
-                            sentences = re.split(r'[.!]', content_text)
-                            for sent in sentences:
-                                if ("provide" in sent.lower() or "confirm" in sent.lower()) and len(sent.strip()) > 20:
-                                    self.last_planner_question = sent.strip()
-                                    logger.debug(f"📝 Extracted request from Orchestrator: {sent.strip()}")
-                                    break
+                        # Skip if this is just an agent description (contains "user_proxy:")
+                        if "user_proxy:" in content_text.lower() or "web_searcher:" in content_text.lower():
+                            logger.debug("Skipping agent description line")
+                        else:
+                            # Look for sentences ending with question marks
+                            import re
+                            questions = re.findall(r'[^.!?]*\?[^.!?]*(?:[.!?]|$)', content_text)
+                            
+                            if questions:
+                                # Get the last question (most relevant)
+                                question = questions[-1].strip()
+                                # Clean up common prefixes
+                                question = re.sub(r'^(Please |Could you |Can you |Would you )', '', question, flags=re.IGNORECASE)
+                                self.last_planner_question = question
+                                logger.debug(f"📝 Extracted question from Orchestrator: {question}")
+                            elif "provide" in content_text.lower() or "confirm" in content_text.lower() or "specify" in content_text.lower():
+                                # It's a request even without a question mark - extract the main sentence
+                                sentences = re.split(r'[.!]', content_text)
+                                for sent in sentences:
+                                    if ("provide" in sent.lower() or "confirm" in sent.lower() or "specify" in sent.lower()) and len(sent.strip()) > 20:
+                                        # Make sure it's not an agent description
+                                        if "user_proxy:" not in sent.lower() and "web_searcher:" not in sent.lower():
+                                            self.last_planner_question = sent.strip()
+                                            logger.debug(f"📝 Extracted request from Orchestrator: {sent.strip()}")
+                                            break
                     
                     # Show ALL other message types
                     logger.info(f"---------- {source.lower()} ----------")
@@ -1050,7 +1163,7 @@ Response:"""
                                 final_answer = str(message.content[0]) if not isinstance(message.content[0], dict) else str(message.content)
             
             except asyncio.TimeoutError:
-                logger.error(f"⏱️ Task timed out after {timeout_seconds}s")
+                logger.error(f"⏱️ Task timed out")
                 if self.planner_result_callback:
                     await self.planner_result_callback("I'm sorry, that's taking too long. Please try again.")
                 return
@@ -1105,6 +1218,9 @@ Response:"""
                 logger.info(f"✅ Task '{task_name}' completed and removed from active tasks")
                 del self.active_tasks[task_id]
             
+            # Mark team as not running
+            self._planner_team_running = False
+            
         except Exception as e:
             logger.error(f"Error in planner team: {e}")
             if self.planner_result_callback:
@@ -1114,6 +1230,9 @@ Response:"""
             if task_id and task_id in self.active_tasks:
                 logger.info(f"❌ Task '{task_name}' failed and removed from active tasks")
                 del self.active_tasks[task_id]
+            
+            # Mark team as not running
+            self._planner_team_running = False
     
     async def process_user_input(
         self,
@@ -1299,17 +1418,30 @@ Response:"""
             logger.info("Stopping memory service...")
             self.memory_service.stop()
         
-        # Cleanup MCP workbench
+        # Cleanup MCP workbenches
         if self.web_search_workbench:
             logger.info("Stopping web search workbench...")
             try:
                 await self.web_search_workbench.stop()
                 logger.info("✅ Web search workbench stopped")
             except Exception as e:
-                logger.error(f"❌ Error stopping workbench: {e}")
-                logger.info("✅ Web search workbench stopped")
+                logger.error(f"❌ Error stopping web search workbench: {e}")
+        
+        if hasattr(self, 'time_workbench') and self.time_workbench:
+            logger.info("Stopping time workbench...")
+            try:
+                await self.time_workbench.stop()
+                logger.info("✅ Time workbench stopped")
             except Exception as e:
-                logger.error(f"❌ Error stopping workbench: {e}")
+                logger.error(f"❌ Error stopping time workbench: {e}")
+        
+        if hasattr(self, 'direct_answer_time_workbench') and self.direct_answer_time_workbench:
+            logger.info("Stopping direct answer time workbench...")
+            try:
+                await self.direct_answer_time_workbench.stop()
+                logger.info("✅ Direct answer time workbench stopped")
+            except Exception as e:
+                logger.error(f"❌ Error stopping direct answer time workbench: {e}")
     
     async def start_background_processing(self):
         """Start background processing tasks (placeholder for compatibility)."""

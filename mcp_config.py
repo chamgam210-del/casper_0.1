@@ -97,6 +97,17 @@ FETCH_PARAMS = StdioServerParams(
 )
 
 # ============================================================================
+# Time and Timezone Tools
+# ============================================================================
+
+TIME_PARAMS = StdioServerParams(
+    command="uvx",
+    args=["mcp-server-time"],
+    env=None,
+    read_timeout_seconds=10,  # Time queries are quick
+)
+
+# ============================================================================
 # Configuration Helpers
 # ============================================================================
 
