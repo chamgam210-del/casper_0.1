@@ -23,9 +23,18 @@ memory_db/
 *.db-wal
 *.db.shadow
 
+# Logs
+logs/
+*.log
+
+# Browser automation traces
+browser_output/
+traces/
+*.network
+*.stacks
+
 # Generated files
 memory_graph_visualization.html
-*.log
 
 # IDE
 .vscode/
@@ -42,6 +51,12 @@ Thumbs.db
 test_output/
 temp/
 .pytest_cache/
+
+# Compiled Python
 __pycache__/
 *.pyc
-test_*.py
+
+# Test files (keep in repo with # prefix to document, but ignore temp test files)
+temp_test_*.py
+debug_*.py
+scratch_*.py

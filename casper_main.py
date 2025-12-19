@@ -22,10 +22,9 @@ from pathlib import Path
 from livekit import agents
 from livekit.agents import Agent, AgentSession, RoomInputOptions, llm, ModelSettings
 # Plugins for speech processing and noise cancellation
-from livekit.plugins import silero, speechmatics, noise_cancellation
+from livekit.plugins import silero, speechmatics, deepgram, noise_cancellation
 # OpenAI plugins for TTS and LLM (LLM used as fallback)
 from livekit.plugins.openai import TTS, LLM
-from livekit.plugins import deepgram
 
 # Import our AutoGen bridge module
 from autogen_bridge import get_autogen_manager
@@ -336,19 +335,34 @@ async def entrypoint(ctx: agents.JobContext):
         force_cpu=True,               # Force CPU (better for Pi)
     )
     
-    # Speech-to-Text: Speechmatics STT with speaker diarization
-    # Optimized for better accuracy and volume sensitivity
-    stt = speechmatics.STT(
-        operating_point="enhanced",  # Best accuracy (vs standard/turbo)
-        language="en",  # Primary language
-        enable_partials=True,  # Enable partial transcripts for faster response
-        enable_diarization=True,  # Enable speaker diarization
-        max_delay=2.5,  # Give more time to capture complete words
-        end_of_utterance_silence_trigger=0.8,  # Reduced - finalize quicker after speech ends
-        speaker_active_format="[Speaker {speaker_id}] {text}",  # Format for speaker ID in output
-        diarization_sensitivity=0.3,  # Lower = less aggressive speaker switching (reduce false speakers)
-        prefer_current_speaker=True,  # Prefer keeping same speaker to reduce false switches
-    )
+    # Speech-to-Text: Choose provider via STT_PROVIDER env var (speechmatics or deepgram)
+    stt_provider = os.getenv("STT_PROVIDER", "deepgram").lower()
+    
+    if stt_provider == "deepgram":
+        # Deepgram STT - FREE tier: 45,000 minutes/month
+        logger.info("🎤 Using Deepgram STT (free tier)")
+        stt = deepgram.STT(
+            model="nova-2",  # Latest model with best accuracy
+            language="en-US",
+            interim_results=True,  # Enable partial transcripts
+            smart_format=True,  # Auto-format punctuation, capitalization
+            punctuate=True,
+            # Note: Deepgram diarization requires different API setup in LiveKit plugin
+        )
+    else:
+        # Speechmatics STT with speaker diarization (requires paid plan)
+        logger.info("🎤 Using Speechmatics STT")
+        stt = speechmatics.STT(
+            operating_point="enhanced",  # Best accuracy (vs standard/turbo)
+            language="en",  # Primary language
+            enable_partials=True,  # Enable partial transcripts for faster response
+            enable_diarization=True,  # Enable speaker diarization
+            max_delay=2.5,  # Give more time to capture complete words
+            end_of_utterance_silence_trigger=0.8,  # Reduced - finalize quicker after speech ends
+            speaker_active_format="[Speaker {speaker_id}] {text}",  # Format for speaker ID in output
+            diarization_sensitivity=0.3,  # Lower = less aggressive speaker switching (reduce false speakers)
+            prefer_current_speaker=True,  # Prefer keeping same speaker to reduce false switches
+        )
     
     # Language Model: OpenAI LLM (used as fallback, overridden by our AutoGen bridge)
     llm_instance = LLM()  # Dummy LLM to ensure LiveKit calls our llm_node method

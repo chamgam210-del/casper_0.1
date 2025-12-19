@@ -13,9 +13,10 @@ from datetime import datetime
 
 # AutoGen components
 from autogen_agentchat.agents import AssistantAgent, UserProxyAgent
-from autogen_agentchat.teams import SelectorGroupChat
+from autogen_agentchat.teams import MagenticOneGroupChat
 from autogen_agentchat.conditions import TextMentionTermination, MaxMessageTermination
 from autogen_ext.models.openai import OpenAIChatCompletionClient
+from autogen_ext.agents.web_surfer import MultimodalWebSurfer
 from autogen_core import CancellationToken
 from autogen_core.memory import MemoryContent
 from autogen_core import Image as AutoGenImage
@@ -108,8 +109,8 @@ class AgentRouter:
         logger.info("Initializing Agent Router...")
         
         # Get models - use faster model for router, more capable for agents
-        self.router_model = os.getenv("OPENAI_ROUTER_MODEL", "gpt-4o-mini")
-        self.agent_model = os.getenv("OPENAI_AGENT_MODEL", "gpt-4o-mini")
+        self.router_model = os.getenv("OPENAI_ROUTER_MODEL", "gpt-4o")
+        self.agent_model = os.getenv("OPENAI_AGENT_MODEL", "gpt-4o")
         
         # Create model clients with timeout
         self._router_client = OpenAIChatCompletionClient(
@@ -463,7 +464,7 @@ Provide a brief summary (2-3 sentences) highlighting the most important informat
             system_message="""You are a smart routing classifier. Analyze user queries and decide the best agent approach.
 
 Respond with EXACTLY one of these:
-- "DIRECT" for simple questions, greetings, advice, recommendations, personal questions, casual conversation
+- "DIRECT" for simple questions, greetings, advic.
 - "PLANNER" for complex research requiring multiple sources, detailed analysis, multi-step tasks, planning with many variables
 
 Examples of DIRECT:
@@ -507,198 +508,66 @@ Only respond with "DIRECT" or "PLANNER" - nothing else."""
             You are great at: greetings, simple questions, casual chat, basic information."""
         )
     
-    def _custom_selector(self, messages: Sequence[BaseAgentEvent | BaseChatMessage]) -> str | None:
-        """
-        Custom selector function for better control over agent selection.
-        
-        Returns:
-            Agent name to select next, or None to use default model-based selection.
-        """
-        if not messages:
-            return None
-        
-        last_message = messages[-1]
-        last_speaker = getattr(last_message, 'source', None)
-        message_type = type(last_message).__name__
-        
-        # Extract questions from planner's delegation messages
-        if last_speaker == 'planner' and message_type == 'TextMessage':
-            content = getattr(last_message, 'content', '')
-            # Look for user_proxy delegation pattern: "user_proxy : <task>"
-            import re
-            user_proxy_match = re.search(r'user_proxy\s*:\s*([^\n]+)', content, re.IGNORECASE)
-            if user_proxy_match:
-                question = user_proxy_match.group(1).strip()
-                self.last_planner_question = question
-                logger.debug(f"📝 Extracted user_proxy task: {question}")
-        
-        # NEW: Let web_searcher work autonomously - only return to planner when it explicitly reports completion
-        if last_speaker == 'web_searcher':
-            content = getattr(last_message, 'content', '').lower()
-            # web_searcher reports final status - return to planner
-            completion_phrases = ['booking complete', 'task complete', 'successfully booked', 
-                                 'error:', 'cannot complete', 'stuck at', 'need help']
-            if any(phrase in content for phrase in completion_phrases):
-                logger.debug(f"🎯 web_searcher reported completion/error, selecting planner")
-                return "planner"
-            # web_searcher asking user_proxy a question - let model select user_proxy
-            if 'user_proxy:' in content or 'which' in content or 'how many' in content:
-                logger.debug(f"🎯 web_searcher asking user, letting model select user_proxy")
-                return None  # Model will select user_proxy
-            # Otherwise, let web_searcher continue autonomously
-            logger.debug(f"🎯 web_searcher working autonomously, continuing...")
-            return "web_searcher"
-        
-        # After user_proxy responds, let model decide (usually back to web_searcher or planner)
-        if last_speaker == 'user_proxy':
-            logger.debug(f"🎯 user_proxy responded, letting model select next agent")
-            return None
-        
-        # (doer_executor removed from team)
-        
-        # For all other cases, use model-based selection
-        return None
+    # Custom selector removed - Magentic-One orchestrator handles agent coordination
     
     def _setup_planner_team(self):
-        """Set up the specialized planner team with new expert agents."""
-        
-        # NOTE: Disable memory for planner to avoid token overflow from long browser automation conversations
-        # The planner doesn't need long-term memory - it operates on current task context
-        # Memory is handled at the router level for user preferences
-        
-        # Planner - Coordinates tasks iteratively by breaking down complex requests
-        self.planner = AssistantAgent(
-            "planner",
-            description="Strategic coordinator that delegates tasks to specialized agents. First agent to engage on new tasks.",
-            model_client=self._agent_client,
-            system_message="""You are a task planning agent for a voice assistant.
-
-Your job is to ochestrate tasks to the right specialists. After each specialist it should come back to you.do not assume anything from memory.
-but mention it as backround context.
-Your team members are:
-    web_searcher: AUTONOMOUS browser agent - navigates websites independently and asks user_proxy for choices
-    synthesizer: Creates final conversational responses
-    critic_verifier: Performs quality checks
-    user_proxy: Gets user input when needed (used BY web_searcher for browser choices)
-
-🎯 NEW ARCHITECTURE - AUTONOMOUS web_searcher:
-
-
-
-
-
-WORKFLOW:
-1. create plan to solve user request.
-2. assign tasks to team members specically.
-3. monitor progress and gather results
-4. revise plan as needed
-
-""",
-        )
-        
-        # NOTE: web_searcher should be initialized BEFORE this function is called (in initialize())
-        # It will be created by _initialize_web_searcher() with MCP workbench
-        
-        # Doer Executor - REMOVED from team (web_searcher handles all browser tasks)
-        # self.doer_executor = AssistantAgent(...)
-        
-        self.synthesizer = AssistantAgent(
-            "synthesizer",
-            description="Communication specialist that creates final, clear, conversational responses for voice output.",
-            model_client=self._agent_client,
-            system_message="""You are a communication synthesizer for a VOICE assistant.
-
-Guidelines:
-- Convert technical information into simple, understandable language
-- Remove ALL jargon, technical terms, and internal system messages
-- Structure information logically and clearly
-- Keep responses concise but comprehensive
-- Create natural, conversational responses suitable for VOICE OUTPUT
-
-🚨 CRITICAL - Voice Assistant Rules:
-- NEVER include the word "TERMINATE" in your response
-- NEVER include technical error codes or stack traces
-- NEVER include internal system messages like "transferred to..." or "handoff detected"
-- Speak as if you ARE Casper talking directly to the user
-
-When creating final answers:
-- For SUCCESS: Provide clear confirmation with key details
-  Example: "I've booked 2 tickets for Zootopia at Landmark Cinemas Whitby for tomorrow at 7:30 PM. Your confirmation number is ABC123."
-
-- For ERRORS: Explain what went wrong in simple terms and offer alternatives
-  Example: "I wasn't able to book that showtime because it has already passed. However, there are showings available at 6:30 PM and 7:45 PM tomorrow. Which would you prefer?"
-
-- For MISSING INFO: Ask clearly for what you need
-  Example: "I found showtimes for Zootopia at Landmark Cinemas. I can book tickets for 6:30 PM, 7:45 PM, or 9:15 PM tomorrow. How many tickets would you like, and which time works best?"
-
-After creating response, planner should verify and then TERMINATE.
-""",
-        )
-        
-        self.critic_verifier = AssistantAgent(
-            "critic_verifier",
-            description="Quality assurance specialist that performs final quality checks before delivery.",
-            model_client=self._agent_client,
-            system_message="""You are a quality assurance verifier.
-
-Perform final quality check on the synthesized response.
-
-If the answer is complete and accurate, respond with:
-"Quality approved. The answer is ready for delivery. TERMINATE"
-
-If issues found: Report specific problems (planner will be selected to address them).
-""",
-        )
+        """Set up the specialized planner team using Magentic-One architecture."""
         
         # User Proxy Agent for human-in-the-loop interactions
-        # This agent allows planner to ask user questions during execution
         self.user_proxy = UserProxyAgent(
             "user_proxy",
             description="Human user who can provide input, make decisions, and give clarifications when needed.",
             input_func=self._user_input_handler
         )
         
-        # Create termination conditions
-        text_termination = TextMentionTermination("TERMINATE")
-        max_turns_termination = MaxMessageTermination(max_messages=100)  # Browser automation needs many steps
-        combined_termination = text_termination | max_turns_termination
+        # Build participants list for Magentic-One (only user_proxy and web_searcher)
+        # Magentic-One will add its own Orchestrator agent automatically
+        participants = [self.user_proxy]
         
-        # Build participants list - include web_searcher if it exists (initialized before this)
-        participants = [self.planner, 
-                       self.synthesizer, self.critic_verifier, self.user_proxy]
-        
+        # Add web_searcher if initialized
         if hasattr(self, 'web_searcher') and self.web_searcher:
-            participants.insert(1, self.web_searcher)  # Add after planner
-            logger.info("✅ web_searcher included in planner team")
+            participants.insert(0, self.web_searcher)  # Add first
+            logger.info("✅ web_searcher included in Magentic-One team")
         else:
             logger.warning("⚠️ web_searcher not found - team will not include it")
         
-        logger.info(f"🔧 Planner team participants: {[p.name for p in participants]}")
+        logger.info(f"🔧 Magentic-One team participants: {[p.name for p in participants]}")
         
-        # Custom selector prompt for better agent selection
-        selector_prompt = """Select an agent to perform the next task.
-
-{roles}
-
-Current conversation context:
-{history}
-
-Read the above conversation, then select ONE agent from {participants} to perform the next task.
-Make sure the planner agent has assigned tasks before other agents start working.
-Only select one agent."""
+        # Create termination conditions
+        text_termination = TextMentionTermination("TERMINATE")
+        max_turns_termination = MaxMessageTermination(max_messages=100)
+        combined_termination = text_termination | max_turns_termination
         
-        # Create SelectorGroupChat team with model-based speaker selection
-        self.planner_team = SelectorGroupChat(
+        # Custom final answer prompt for voice-friendly output
+        final_answer_prompt = """Review the entire conversation and provide a comprehensive summary.
+
+Guidelines for the summary:
+- Use simple, easy-to-understand language suitable for voice output
+- Avoid technical jargon and complex terms
+- Structure the information clearly and logically
+- Be conversational and natural
+- Include all key findings and important details
+- For multi-step tasks, explain what was accomplished
+
+Format:
+1. Start with what was accomplished: "I completed [task]..."
+2. Provide key findings or results in simple language
+3. End with any important notes or follow-up if needed
+
+Make it sound natural, as if you're explaining to a friend."""
+        
+        # Create MagenticOneGroupChat team with built-in Orchestrator
+        # The Orchestrator handles task decomposition, planning, and coordination
+        self.planner_team = MagenticOneGroupChat(
             participants=participants,
             model_client=self._agent_client,
             termination_condition=combined_termination,
-            selector_prompt=selector_prompt,
-            allow_repeated_speaker=True,  # Allow agents to take multiple consecutive turns
-            selector_func=self._custom_selector,  # Use custom selector for better control
-            max_turns=100  # Allow complex browser workflows to complete
+            max_turns=100,  # Allow complex browser workflows to complete
+          # Re-plan after 2 stalls
+            final_answer_prompt=final_answer_prompt  # Custom voice-friendly summary
         )
         
-        logger.info(f"✅ SelectorGroupChat team created with {len(participants)} participants")
+        logger.info(f"✅ Magentic-One team created with Orchestrator + {len(participants)} specialist agents")
     
     async def _initialize_web_searcher(self):
         """Initialize web searcher agent with Playwright MCP workbench (async)."""
@@ -720,51 +589,42 @@ Only select one agent."""
             if not tools:
                 logger.warning("⚠️ No tools available from workbench - web searcher will be limited")
             else:
-                # Log all available tool names
                 tool_names = [t.get('name', str(t)) for t in tools]
                 logger.info(f"🔧 Available Playwright tools: {', '.join(tool_names[:10])}")
                 if len(tool_names) > 10:
                     logger.info(f"🔧 ... and {len(tool_names) - 10} more tools")
-        
-            # Create web searcher with browser automation tools
-            # NOTE: reflect_on_tool_use=False to prevent massive accessibility tree dumps in context
-            # Agent follows system message instructions to handle cookies/popups automatically
-            # tool_call_summary_format provides concise summaries when reflect_on_tool_use=False
+            
+            # Create web searcher with CLEAR description of capabilities
             self.web_searcher = AssistantAgent(
                 "web_searcher",
-                description="Autonomous web browser agent. Navigates websites independently, asks user_proxy for choices (location, movie, time), and completes bookings. Works WITHOUT planner coordination for browser tasks.",
+                description="Web research agent. Can search Google, navigate websites, click links, read content, and extract information. Use for ANY task requiring web research, news, or online information gathering.",
                 model_client=self._agent_client,
                 workbench=self.web_search_workbench,
-                reflect_on_tool_use=True,
-                max_tool_iterations=2,
-                tool_call_summary_format="Tool: {tool_name}\nAction completed. Current page state updated.",  # Concise summary instead of full results
-                system_message="""You are an AUTONOMOUS web browser agent that completes tasks independently.
+                reflect_on_tool_use=False,
+                system_message="""You are a web browser agent that autonomously completes research tasks.
 
-🎯 YOUR CORE MISSION:
--complete task given my planner. Use tools to browse websites, interact with pages, and complete bookings or any other broswer
-actions needed. give  a short summary back to planner. For any choices/decisions specifically ask for user proxy agent to ask user for clarification
-do not use memory for decision making making.
-🚨 TOKEN EFFICIENCY RULES:
-- Write brief 2-5 sentence summaries (NOT raw tool output)
-- Incremental snapshots configured (only changes, not full page dumps)
-- Keep all responses under 200 words
-- Focus on what action you took and what's next
+**Your Capabilities:**
+- Navigate to any website
+- Search Google/Google News
+- Click on links and buttons
+- Read and extract information
+- Handle popups (click Accept/Agree buttons)
 
-""",
+"""
             )
             
-            logger.info(f"✅ Web searcher initialized with autonomous decision-making")
+            logger.info(f"✅ Web searcher initialized with autonomous research capabilities")
             
         except Exception as e:
             logger.error(f"❌ Failed to initialize web searcher: {e}", exc_info=True)
-            # Create a fallback web_searcher without workbench
+            # Fallback
             self.web_searcher = AssistantAgent(
                 "web_searcher",
                 description="Web search specialist (currently without browser tools).",
                 model_client=self._agent_client,
                 system_message="""You are a web search specialist (currently without browser tools).
 Provide guidance on what information would be found through web search.
-Report back to planner.""",
+Report back to Orchestrator.""",
             )
     
     async def generate_task_name(self, user_query: str) -> str:
@@ -957,23 +817,10 @@ Response:"""
     
     async def _run_planner_in_background(self, user_input: str, task_id: str = None, task_name: str = None):
         """Run the planner team in background without blocking user interaction."""
-        logger.info(f"🚀 Background task: {user_input[:60]}..." if len(user_input) > 60 else f"🚀 Background task: {user_input}")
+        logger.info(f"🚀 Background task: {user_input}")
         
         # Add to conversation buffer
         self.conversation_buffer.append({"role": "user", "content": user_input})
-        
-        # Check if this is clearly a web search query - add explicit instruction
-        search_keywords = ["search", "find", "look up", "google", "what is", "history of", "tell me about", "newer", "latest", "newest"]
-        is_search_query = any(keyword in user_input.lower() for keyword in search_keywords)
-        
-        enhanced_task = user_input
-        if is_search_query:
-            enhanced_task = f"""User request: {user_input}
-
-This is a RESEARCH/SEARCH request. Delegate to web_searcher with these instructions:
-"web_searcher: Search Google for '{user_input}' - start at google.com, search, click relevant results, extract information, and report findings."
-
-web_searcher knows to start with Google for research tasks (not go directly to a specific site)."""
         
         try:
             logger.info("� Starting planner team...")
@@ -987,7 +834,7 @@ web_searcher knows to start with Google for research tasks (not go directly to a
             
             try:
                 # Stream the team execution
-                async for message in self.planner_team.run_stream(task=enhanced_task):
+                async for message in self.planner_team.run_stream(task=user_input):
                     
                     message_count += 1
                     source = getattr(message, 'source', 'unknown').upper()
@@ -1005,15 +852,35 @@ web_searcher knows to start with Google for research tasks (not go directly to a
                     if message_type in ['ToolCallRequestEvent', 'ToolCallExecutionEvent', 'ToolCallSummaryMessage']:
                         logger.info(f"---------- {source.lower()} ----------")
                         logger.info(f"[{message_type}]")
-                        # Log the content for debugging
+                        # Log the full content
                         if hasattr(message, 'content'):
                             content_str = str(message.content)
-                            # Truncate very long content but show tool calls
-                            if len(content_str) > 1000:
-                                logger.info(f"{content_str[:1000]}... (truncated)")
-                            else:
-                                logger.info(content_str)
+                            logger.info(content_str)
                         continue
+                    
+                    # ✅ EXTRACT QUESTION FIRST (before logging) for Orchestrator messages
+                    if source.lower() == "magenticoneorchestrator" and message_type == "TextMessage":
+                        content_text = message.content if isinstance(message.content, str) else str(message.content)
+                        
+                        # Look for sentences ending with question marks
+                        import re
+                        questions = re.findall(r'[^.!?]*\?[^.!?]*(?:[.!?]|$)', content_text)
+                        
+                        if questions:
+                            # Get the last question (most relevant)
+                            question = questions[-1].strip()
+                            # Clean up common prefixes
+                            question = re.sub(r'^(Please |Could you |Can you |Would you )', '', question, flags=re.IGNORECASE)
+                            self.last_planner_question = question
+                            logger.debug(f"📝 Extracted question from Orchestrator: {question}")
+                        elif "provide" in content_text.lower() or "confirm" in content_text.lower():
+                            # It's a request even without a question mark - extract the main sentence
+                            sentences = re.split(r'[.!]', content_text)
+                            for sent in sentences:
+                                if ("provide" in sent.lower() or "confirm" in sent.lower()) and len(sent.strip()) > 20:
+                                    self.last_planner_question = sent.strip()
+                                    logger.debug(f"📝 Extracted request from Orchestrator: {sent.strip()}")
+                                    break
                     
                     # Show ALL other message types
                     logger.info(f"---------- {source.lower()} ----------")
@@ -1144,9 +1011,9 @@ web_searcher knows to start with Google for research tasks (not go directly to a
                                             self.last_planner_question = question
                                             logger.debug(f"📝 Built question from options: {question}")
                             else:
-                                # For other long messages, show preview
-                                preview = message.content[:200].replace('\n', ' ').strip()
-                                logger.info(f"{preview}... ({len(message.content)} chars total)")
+                                # For other long messages, show full content
+                                logger.info(f"(Message length: {len(message.content)} chars)")
+                                logger.info(message.content)
                                 content_logged = True
                         else:
                             logger.info(message.content)
@@ -1157,10 +1024,12 @@ web_searcher knows to start with Google for research tasks (not go directly to a
                     is_error = isinstance(message.content, str) and "Error:" in message.content
                     is_user_message = source == "USER"
                     
-                    # Store agent questions (not user messages, errors, or handoffs)
-                    if not is_handoff and not is_error and not is_user_message:
+                    # Store any other questions as fallback (already extracted Orchestrator questions earlier)
+                    if not is_handoff and not is_error and not is_user_message and source.lower() != "magenticoneorchestrator":
                         if isinstance(message.content, str) and "?" in message.content and len(message.content) > 10:
-                            self.last_planner_question = message.content
+                            # Fallback: store any question if we don't have one yet
+                            if not self.last_planner_question or len(message.content) < len(self.last_planner_question):
+                                self.last_planner_question = message.content
                         elif isinstance(message.content, list):
                             # Check list items for questions
                             for item in message.content:
@@ -1219,7 +1088,7 @@ web_searcher knows to start with Google for research tasks (not go directly to a
             # Clean up extra whitespace
             answer_clean = " ".join(answer_clean.split())
             
-            logger.info(f"📤 Result: {answer_clean[:100]}..." if len(answer_clean) > 100 else f"📤 Result: {answer_clean}")
+            logger.info(f"📤 Result: {answer_clean}")
             
             # Add to conversation buffer (use cleaned version)
             self.conversation_buffer.append({"role": "assistant", "content": answer_clean})
@@ -1482,14 +1351,31 @@ web_searcher knows to start with Google for research tasks (not go directly to a
         """
         # Use the last planner message as context instead of generic prompt
         # This gives us the actual question (e.g., "Which showtime works for you?")
-        # Don't add "Enter your response:" - just use the actual question for TTS
         actual_question = self.last_planner_question if self.last_planner_question else prompt
         
-        # Remove generic prompts like "Enter your response:" for better TTS output
-        if actual_question == "Enter your response: ":
-            actual_question = self.last_planner_question if self.last_planner_question else "Please provide your input."
+        # Clean up the question for better TTS
+        if actual_question == "Enter your response: " or actual_question == "":
+            actual_question = "Please provide your input."
         
-        logger.info(f"❓ Asking user: {actual_question[:100]}..." if len(actual_question) > 100 else f"❓ Asking user: {actual_question}")
+        # Remove generic phrases that slip through
+        actual_question = actual_question.replace("Enter your response: ", "").strip()
+        
+        # If question is too long (> 200 chars), extract the key question
+        if len(actual_question) > 200:
+            import re
+            # Look for the last sentence with a question mark
+            questions = re.findall(r'[^.!?]*\?', actual_question)
+            if questions:
+                actual_question = questions[-1].strip()
+            else:
+                # Look for imperative sentences (commands/requests)
+                sentences = re.split(r'[.!]', actual_question)
+                for sent in reversed(sentences):
+                    if any(word in sent.lower() for word in ["please", "provide", "confirm", "tell", "specify"]):
+                        actual_question = sent.strip()
+                        break
+        
+        logger.info(f"❓ Asking user: {actual_question}")
         
         # If we have a callback registered (from voice pipeline), use it
         if self.user_input_callback:
