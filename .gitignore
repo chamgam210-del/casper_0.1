@@ -27,6 +27,10 @@ memory_db/
 memory_graph_visualization.html
 *.log
 
+# Browser output and traces
+browser_output/
+traces/
+
 # IDE
 .vscode/
 .idea/
