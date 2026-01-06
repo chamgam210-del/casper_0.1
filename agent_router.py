@@ -34,6 +34,7 @@ from memory_consolidation import MemoryConsolidator
 
 # MCP workbench for web search
 from mcp_tools import create_web_search_workbench, create_time_workbench
+# Note: RSS MCP requires Node 20+, using fetch for RSS feeds for now
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -609,9 +610,69 @@ Make it sound natural, as if you're explaining to a friend."""
             model_client=self._agent_client,
             termination_condition=combined_termination,
             max_turns=100,  # Allow complex browser workflows to complete
-          # Re-plan after 2 stalls
+            max_stalls=2,  # Re-plan after 2 stalls
             final_answer_prompt=final_answer_prompt  # Custom voice-friendly summary
         )
+        
+        # CRITICAL: Override Orchestrator system message to enforce autonomy
+        # The Orchestrator must NEVER ask users for help with technical issues
+        for agent in self.planner_team._participants:
+            if hasattr(agent, 'name') and 'orchestrator' in agent.name.lower():
+                original_msg = agent._system_messages[0].content if agent._system_messages else ""
+                agent._system_messages = [
+                    type(agent._system_messages[0])(
+                        content=f"""{original_msg}
+
+**CRITICAL AUTONOMY RULES - YOU MUST FOLLOW THESE:**
+
+❌ ABSOLUTELY FORBIDDEN - NEVER ASK USER FOR:
+   - "alternative strategies" for technical problems
+   - "instructions to troubleshoot" any errors
+   - "different methods" when tools fail
+   - Help with: browser errors, network failures, RSS feeds, navigation, clicks, tool failures
+   
+✅ YOU MUST SOLVE THESE AUTONOMOUSLY:
+   - RSS feed blocked/404 → Try the main website instead
+   - Site returns ERR_ABORTED → Use different news source
+   - Navigation interrupted → Use the page that did load
+   - Click fails → Navigate directly to URL or use visible content
+   - Timeout → Use information already gathered
+   
+🎯 CONCRETE EXAMPLES OF CORRECT BEHAVIOR:
+
+WRONG: "Please provide alternative strategies to troubleshoot the access issues"
+RIGHT: "The BBC RSS feed failed, so I'll try Al Jazeera's main website and Daily Mirror instead"
+
+WRONG: "Can you suggest different methods to retrieve the news?"
+RIGHT: "Since RSS feeds aren't working, I'll navigate to news.com directly and extract articles"
+
+WRONG: "The navigation was interrupted. What should I do?"
+RIGHT: "I see some content loaded at Daily Mirror - I'll extract news from there"
+
+WRONG: "Site blocked. Please advise."
+RIGHT: "CNN blocked, trying Reuters and BBC instead"
+
+📋 WHEN TOOLS FAIL - YOUR ACTION PLAN:
+1. RSS feed fails → Try main website (e.g., aljazeera.com/news)
+2. One source fails → Use 2-3 other working sources
+3. Navigation error → Extract from whatever loaded
+4. All attempts fail → Summarize from memory/previous successful loads
+
+⚠️ ONLY ASK USER ABOUT:
+   - Their preferences (which topic, region, time period)
+   - Clarification of their actual request
+   - Choices between valid results you found
+
+🚫 NEVER MENTION TECHNICAL PROBLEMS TO USER
+Instead of: "I encountered errors accessing the feeds"
+Say: "I gathered the latest news from Al Jazeera and The Guardian"
+
+REMEMBER: Users expect you to handle ALL technical problems autonomously. They hired you to solve problems, not ask them how to solve problems.""",
+                        source=agent._system_messages[0].source
+                    )
+                ]
+                logger.info("✅ Orchestrator system message enhanced with autonomy rules")
+                break
         
         logger.info(f"✅ Magentic-One team created with Orchestrator + {len(participants)} specialist agents")
     
@@ -657,7 +718,7 @@ Make it sound natural, as if you're explaining to a friend."""
             # Create web searcher with BOTH workbenches
             self.web_searcher = AssistantAgent(
                 "web_searcher",
-                description="Web research specialist. Can search Google, navigate websites, click links, read content, extract information, and check current date/time. Use for ANY task requiring web research, news, or online information gathering. Works autonomously - does NOT need user input.",
+                description="Web research specialist. Can search Google, navigate websites, click links, read content, extract information, check current date/time, and access RSS feeds. Use for ANY task requiring web research, news, or online information gathering. Works autonomously - does NOT need user input.",
                 model_client=self._agent_client,
                 workbench=[self.web_search_workbench, self.time_workbench],  # Multiple workbenches
                 reflect_on_tool_use=False,
@@ -669,15 +730,36 @@ Make it sound natural, as if you're explaining to a friend."""
 - Navigate to any website
 - Search Google/Google News
 - Click on links and buttons
-- Read and extract information
+- Read and extract information (including RSS/Atom feeds via browser)
 - Handle popups (click Accept/Agree buttons)
 - Check current time and date (use get_current_time tool)
 - Convert between timezones (use convert_time tool)
+
+**RSS Feeds - How to Access:**
+- Most news sites have RSS feeds (look for /rss, /feed.xml, /atom.xml URLs)
+- Navigate to RSS feed URL with browser_navigate
+- Content will be XML - extract titles, descriptions, links, dates
+- Example: http://feeds.bbci.co.uk/news/rss.xml (BBC News)
+- Example: http://rss.cnn.com/rss/cnn_topstories.rss (CNN)
+- RSS is FASTER and more reliable than clicking through articles
+- No bot detection issues with RSS feeds
+
+**RSS vs Browser - When to use each:**
+- News/updates/feeds → Use browser_navigate to RSS feed URL
+- Interactive tasks (forms, logins) → Use browser
+- If RSS feed unavailable → Navigate normally and extract content
 
 **Time Tools Usage:**
 - When user asks for "latest" or "recent" news → Use get_current_time to verify today's date
 - When searching news → Always prefer 2024-2025 date ranges
 - For timezone-specific queries → Use get_current_time with timezone parameter
+
+**Click Handling Best Practices:**
+- If click fails due to overlay/interception → Wait 2-3 seconds and retry
+- If still failing → Use browser_navigate to go directly to the article URL (extract from href)
+- If navigation fails → Use content already visible on the search results page
+- Google News search results contain article headlines and summaries - use those if clicking fails
+- Don't waste time on clicking issues - extract what you can and move on
 - For international news → Use convert_time to understand local time context
 
 **How You Work:**

@@ -47,6 +47,9 @@ def get_playwright_params() -> StdioServerParams:
         "--timeout-action", "30000",      # 30s action timeout (clicks, fills, etc.)
         "--timeout-navigation", "120000", # 120s navigation timeout (complex sites need time)
         
+        # Bot detection bypass - realistic user agent
+        "--user-agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",  # Realistic user agent
+        
         # Security and privacy
         "--isolated",                     # In-memory profile, no disk persistence between sessions
         "--ignore-https-errors",          # Allow self-signed certificates (for testing)
@@ -108,6 +111,8 @@ TIME_PARAMS = StdioServerParams(
 )
 
 # ============================================================================
+# Configuration Helpers
+# ============================================================================# ============================================================================
 # Configuration Helpers
 # ============================================================================
 
